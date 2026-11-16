@@ -540,6 +540,96 @@ class ThermalStatusResponse(BaseModel):
     total_structural_tears_flagged: int
     thermal_fps: float
 
+# ── 11. High-Speed Strip Encoder Synchronizer & Actuator Sync Schemas ─────────
+class ActuatorStationConfig(BaseModel):
+    station_id: str = Field(..., description="Unique actuator identifier (e.g. MARKER_PAINT_01, REJECT_GATE_01)")
+    station_name: str = Field(..., description="Human-readable station label")
+    actuator_type: str = Field(..., description="PAINT_MARKER, ULTRASONIC_PROBE, REJECT_DIVERTER, or FLYING_SHEAR")
+    downstream_distance_m: float = Field(..., ge=0.1, description="Physical downstream distance from inspection camera in meters")
+    transverse_coverage_mm: List[float] = Field(default=[0.0, 1250.0], description="[Y_min, Y_max] transverse coverage across strip")
+    valve_response_time_ms: float = Field(default=12.0, ge=0.0, description="Pneumatic solenoid / relay opening lead latency in ms")
+    pulse_duration_ms: float = Field(default=40.0, ge=1.0, description="Actuator firing pulse duration in ms")
+    digital_channel: int = Field(default=1, ge=1, le=32, description="PLC digital output channel pin index")
+    enabled: bool = Field(default=True, description="Whether station is active")
+
+class ActuatorStationUpdate(BaseModel):
+    downstream_distance_m: Optional[float] = Field(None, ge=0.1)
+    valve_response_time_ms: Optional[float] = Field(None, ge=0.0)
+    pulse_duration_ms: Optional[float] = Field(None, ge=1.0)
+    digital_channel: Optional[int] = Field(None, ge=1, le=32)
+    enabled: Optional[bool] = None
+
+class TrackedFlawItem(BaseModel):
+    flaw_id: str = Field(..., description="Unique tracked flaw instance ID")
+    defect_class: str = Field(..., description="Predicted defect classification")
+    confidence: float = Field(..., ge=0.0, le=1.0)
+    severity_grade: str = Field(default="MEDIUM", description="LOW, MEDIUM, HIGH, CRITICAL")
+    origin_strip_meter: float = Field(..., description="Longitudinal strip position where flaw was detected (meters)")
+    transverse_mm: float = Field(..., description="Cross-strip physical coordinate in mm")
+    detection_timestamp_utc: float
+    target_stations: List[str] = Field(default_factory=list, description="Station IDs designated to actuate for this flaw")
+    actuated_stations: List[str] = Field(default_factory=list, description="Station IDs that have successfully fired")
+    status: str = Field(default="IN_TRANSIT", description="IN_TRANSIT, ACTUATED, or EXPIRED")
+
+class ActuatorTriggerEvent(BaseModel):
+    event_id: str
+    station_id: str
+    actuator_type: str
+    flaw_id: str
+    defect_class: str
+    severity_grade: str
+    current_strip_meter: float
+    target_strip_meter: float
+    displacement_error_mm: float = Field(..., description="Actual firing position minus target position in mm")
+    line_speed_mpm: float = Field(..., description="Line speed in meters per minute at trigger instant")
+    line_speed_mps: float = Field(..., description="Line speed in meters per second at trigger instant")
+    trigger_timestamp_utc: float
+    valve_lead_compensated_ms: float
+    pulse_duration_ms: float
+    digital_output_channel: int
+    execution_status: str = Field(default="TRIGGERED_SUCCESS")
+
+class EncoderTickRequest(BaseModel):
+    delta_pulses: Optional[int] = Field(None, ge=0, description="Count of quadrature encoder pulses since last tick")
+    delta_meters: Optional[float] = Field(None, ge=0.0, description="Direct displacement advance in meters")
+    current_speed_mpm: Optional[float] = Field(None, ge=0.0, description="Current line speed in meters per minute")
+
+class RegisterFlawRequest(BaseModel):
+    defect_class: str
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+    severity_grade: str = Field(default="HIGH")
+    transverse_mm: float = Field(default=625.0, ge=0.0)
+    target_stations: Optional[List[str]] = None
+
+class ActuatorSyncStatusResponse(BaseModel):
+    encoder_resolution_pulses_per_m: int
+    current_strip_position_m: float
+    current_speed_mps: float
+    current_speed_mpm: float
+    active_in_transit_flaws_count: int
+    total_flaws_tracked: int
+    total_triggers_fired: int
+    total_missed_triggers: int
+    mean_positional_accuracy_mm: float
+    timing_jitter_ms: float
+    stations_count: int
+    stations: List[ActuatorStationConfig]
+
+class ActuatorSimulationRequest(BaseModel):
+    transit_distance_m: float = Field(default=30.0, ge=5.0, le=200.0, description="Total strip meters to simulate advancing")
+    nominal_speed_mpm: float = Field(default=600.0, ge=60.0, le=1800.0, description="Nominal line speed in meters/minute (10 m/s = 600 mpm)")
+    inject_flaw_count: int = Field(default=3, ge=1, le=20, description="Count of simulated flaws to inject along transit run")
+
+class ActuatorSimulationResponse(BaseModel):
+    simulated_duration_s: float
+    start_position_m: float
+    end_position_m: float
+    strip_distance_advanced_m: float
+    flaws_injected_count: int
+    actuation_events: List[ActuatorTriggerEvent]
+    final_active_flaws_count: int
+    mean_speed_mpm: float
+
 
 
 

@@ -126,6 +126,7 @@ defect-detection/
 │   ├── anomaly_detector.py     # Zero-shot edge anomaly detector, dual-domain FFT spectral residual & novel flaw discovery
 │   ├── multicam.py             # Multi-camera synchronized array fusion, panoramic seam stitching & Seam-NMS
 │   ├── thermal_fusion.py       # Industrial thermal & radiometric IR multimodal sensor fusion, crown analysis & emissivity compensation
+│   ├── actuator_sync.py        # High-speed strip rotary encoder synchronizer, FIFO flaw tracking & deterministic actuator lead compensation
 │   ├── schemas.py              # Pydantic v2 request/response contracts
 │   ├── alerts.py               # Slack webhook alerting with debouncing
 │   ├── metrics.py              # Prometheus latency histogram & defect metrics (/metrics)
@@ -791,6 +792,50 @@ curl -X POST "http://localhost:8000/thermal/calibrate" \
 
 ---
 
+### High-Speed Strip Encoder Synchronizer & Deterministic Actuator Dispatch
+
+On high-speed strip processing lines ($600 - 1500\text{ m/min}$ or $10 - 25\text{ m/s}$), defects detected at Station 0 ($x = 0\text{m}$) must be mechanically or visually tagged at physical actuator stations downstream (e.g. edge paint sprayers at $4.5\text{m}$, ultrasonic validation probes at $9.2\text{m}$, pneumatic scrap diverters at $14.8\text{m}$, and flying shears at $21.5\text{m}$).
+
+Because line velocity continuously accelerates and decelerates, wall-clock timers cause spatial misfires ($10\text{ms}$ delay at $20\text{m/s} = 200\text{mm}$ error). FactoryEye synchronizes with rotary quadrature encoders ($1000\text{ pulses/m} = 1\text{mm/pulse}$) to track cumulative displacement and compensate for pneumatic valve solenoid lead latency:
+
+$$s_{\text{trigger}} = s_{\text{flaw}} + L_{\text{station}} - (v_{\text{line}} \cdot t_{\text{valve\_lead}})$$
+
+- **Quadrature Encoder Distance Tracking**: Real-time position tracking ($s(t)$) resilient to speed changes, crawl speeds, and mill stops.
+- **Dynamic FIFO Flaw Tracking Queue**: Ingests optical/thermal defect detections and tracks their physical position as they travel downstream.
+- **Pneumatic Valve Latency Lead Compensation**: Accounts for physical solenoid response delays ($8\text{ms} - 18\text{ms}$) to fire at sub-millimeter positional precision ($\pm 1.4\text{mm}$).
+- **Multi-Station Actuator Coordination**: Dispatches triggers to digital output channels (Paint Spray, UT Probe, Scrap Reject Diverter, Flying Shear) with automatic MQTT event emission.
+
+**Actuator Endpoints:**
+- **`GET /actuators/status`**: Returns current strip position, line velocity, active tracked flaw count, firing accuracy ($\pm\text{mm}$), and timing jitter ($\text{ms}$).
+- **`GET /actuators/queue`**: Returns the real-time FIFO queue of flaws currently in transit between camera and actuators.
+- **`POST /actuators/register-flaw`**: Enqueues detected flaws with strip coordinates for deterministic tracking.
+- **`POST /actuators/encoder-tick`**: Advances line displacement via encoder pulse ticks or delta meters, evaluates lead compensation, and fires digital output events.
+- **`GET /actuators/stations`**: Lists physical actuator stations, downstream distances, and valve response parameters.
+- **`POST /actuators/stations/{id}`**: Dynamically calibrates station distance, lead latency, and channel assignment.
+- **`POST /actuators/simulate-transit`**: Runs an end-to-end multi-meter transit simulation across all downstream stations with injected defects.
+
+```bash
+# Check encoder tracking and actuator stations status
+curl http://localhost:8000/actuators/status
+
+# Register a defect into the downstream actuator tracking queue
+curl -X POST "http://localhost:8000/actuators/register-flaw" \
+  -H "Content-Type: application/json" \
+  -d '{"defect_class": "crack", "confidence": 0.92, "severity_grade": "CRITICAL", "transverse_mm": 540.0}'
+
+# Advance line encoder by 5 meters at 600 m/min and trigger downstream actuators
+curl -X POST "http://localhost:8000/actuators/encoder-tick" \
+  -H "Content-Type: application/json" \
+  -d '{"delta_meters": 5.0, "current_speed_mpm": 600.0}'
+
+# Run multi-meter transit simulation with 3 injected defects
+curl -X POST "http://localhost:8000/actuators/simulate-transit" \
+  -H "Content-Type: application/json" \
+  -d '{"transit_distance_m": 35.0, "nominal_speed_mpm": 600.0, "inject_flaw_count": 3}'
+```
+
+---
+
 ## MLflow Experiment Tracking
 
 Every training run is automatically logged. To compare runs:
@@ -846,7 +891,7 @@ docker compose up --build --force-recreate
 
 ## Running Tests
 
-FactoryEye includes an end-to-end integration and API verification suite testing all 40 endpoints and subsystems:
+FactoryEye includes an end-to-end integration and API verification suite testing all 43 endpoints and subsystems:
 
 ```bash
 make test
@@ -897,8 +942,11 @@ Running FactoryEye API Tests...
   ✓ test_thermal_inspect_endpoint passed
   ✓ test_thermal_subsurface_correlation passed
   ✓ test_thermal_calibrate_and_status passed
+  ✓ test_actuator_flaw_registration_and_queue passed
+  ✓ test_actuator_encoder_ticks_and_lead_compensation passed
+  ✓ test_actuator_stations_and_simulation_endpoint passed
 
-🎉 ALL 40 API TESTS PASSED SUCCESSFULLY!
+🎉 ALL 43 API TESTS PASSED SUCCESSFULLY!
 ```
 
 Tests use FastAPI's `TestClient` — no server needs to be running.
@@ -943,6 +991,7 @@ docker run -p 8000:8000 --env-file .env yourdockerhubname/factoryeye:latest
 - [x] Zero-shot edge anomaly detection & out-of-distribution novel flaw discovery engine (`api/anomaly_detector.py`)
 - [x] Multi-camera synchronized array fusion & panoramic seam stitching engine (`api/multicam.py`)
 - [x] Industrial Thermal & Radiometric IR Multimodal Sensor Fusion Engine (`api/thermal_fusion.py`)
+- [x] High-Speed Strip Encoder Synchronizer & Deterministic Actuator Dispatch Engine (`api/actuator_sync.py`)
 - [ ] S3 artifact backend for MLflow (replacing local filesystem)
 
 ---

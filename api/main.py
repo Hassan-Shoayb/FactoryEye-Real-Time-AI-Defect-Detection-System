@@ -28,7 +28,8 @@ from api.schemas import (
     ShearCutRequest, ShearCutPlanResponse, CoilQualityMapExport,
     AnomalyDetectResponse, NovelFlawListResponse, NovelFlawClassifyRequest, AnomalyStatsSummary,
     CameraRigConfig, CameraRigConfigUpdate, FusedDefect, MultiCamInspectResponse, MultiCamStatusResponse,
-    ThermalCalibrationConfig, ThermalCalibrationUpdate, ThermalCorrelatedDefect, ThermalProfileResponse, ThermalInspectResponse, ThermalStatusResponse
+    ThermalCalibrationConfig, ThermalCalibrationUpdate, ThermalCorrelatedDefect, ThermalProfileResponse, ThermalInspectResponse, ThermalStatusResponse,
+    ActuatorStationConfig, ActuatorStationUpdate, TrackedFlawItem, ActuatorTriggerEvent, EncoderTickRequest, RegisterFlawRequest, ActuatorSyncStatusResponse, ActuatorSimulationRequest, ActuatorSimulationResponse
 )
 from api.inference import engine
 from api.canary import canary_router
@@ -39,6 +40,7 @@ from api.digital_twin import digital_twin_engine
 from api.anomaly_detector import anomaly_detector
 from api.multicam import multicam_engine
 from api.thermal_fusion import thermal_engine
+from api.actuator_sync import actuator_sync_engine
 from api.alerts import alert_manager
 from api.metrics import metrics_collector
 from api.drift import drift_monitor
@@ -512,6 +514,65 @@ async def get_thermal_status():
 async def calibrate_thermal_sensor(update: ThermalCalibrationUpdate):
     """Updates steel emissivity, nominal target temperature, and thermal gradient alarm thresholds."""
     return thermal_engine.update_config(update)
+
+# ── 3j. High-Speed Strip Encoder Synchronizer & Deterministic Actuators ───────
+@app.get("/actuators/status", response_model=ActuatorSyncStatusResponse, tags=["Actuator Synchronization"])
+async def get_actuator_sync_status():
+    """Returns real-time rotary encoder strip displacement, velocity, and physical actuator telemetry."""
+    return actuator_sync_engine.get_status()
+
+@app.get("/actuators/queue", response_model=List[TrackedFlawItem], tags=["Actuator Synchronization"])
+async def get_in_transit_flaw_queue():
+    """Returns the real-time FIFO tracking queue of flaws in flight along the downstream conveyor."""
+    return actuator_sync_engine.get_queue()
+
+@app.post("/actuators/register-flaw", response_model=TrackedFlawItem, tags=["Actuator Synchronization"])
+async def register_flaw_for_actuation(flaw: RegisterFlawRequest):
+    """Registers a detected defect into the deterministic tracking queue for downstream actuator firing."""
+    return actuator_sync_engine.register_flaw(
+        defect_class=flaw.defect_class,
+        confidence=flaw.confidence,
+        severity_grade=flaw.severity_grade,
+        transverse_mm=flaw.transverse_mm,
+        target_stations=flaw.target_stations
+    )
+
+@app.post("/actuators/encoder-tick", response_model=List[ActuatorTriggerEvent], tags=["Actuator Synchronization"])
+async def advance_encoder_tick(tick: EncoderTickRequest):
+    """
+    Advances strip distance via encoder pulse count or delta meters, updates line velocity,
+    and returns any deterministic valve-lead compensated triggers fired during this tick.
+    """
+    return actuator_sync_engine.advance_encoder(
+        delta_pulses=tick.delta_pulses,
+        delta_meters=tick.delta_meters,
+        current_speed_mpm=tick.current_speed_mpm
+    )
+
+@app.get("/actuators/stations", response_model=List[ActuatorStationConfig], tags=["Actuator Synchronization"])
+async def list_actuator_stations():
+    """Returns all registered physical actuator stations (paint markers, scrap diverters, flying shears)."""
+    return actuator_sync_engine.get_stations()
+
+@app.post("/actuators/stations/{station_id}", response_model=ActuatorStationConfig, tags=["Actuator Synchronization"])
+async def update_actuator_station(station_id: str, update: ActuatorStationUpdate):
+    """Configures physical downstream offset, valve response latency compensation, or activation state."""
+    try:
+        return actuator_sync_engine.update_station(station_id, update)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+@app.post("/actuators/simulate-transit", response_model=ActuatorSimulationResponse, tags=["Actuator Synchronization"])
+async def simulate_actuator_transit(req: ActuatorSimulationRequest):
+    """
+    Simulates a multi-meter continuous strip transit at high velocity with injected defect detections,
+    demonstrating millisecond valve-lead compensated actuator triggers.
+    """
+    return actuator_sync_engine.simulate_transit(
+        transit_distance_m=req.transit_distance_m,
+        nominal_speed_mpm=req.nominal_speed_mpm,
+        inject_flaw_count=req.inject_flaw_count
+    )
 
 # ── 4. QA Defect Audit Log & Analytics ──────────────────────────────────────
 @app.get("/audit/defects", response_model=AuditQueryResponse, tags=["Audit & QA"])

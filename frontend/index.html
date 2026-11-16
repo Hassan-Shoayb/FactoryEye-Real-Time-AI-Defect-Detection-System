@@ -976,6 +976,112 @@
                 </div>
             </div>
 
+            <!-- High-Speed Strip Encoder Synchronizer & Deterministic Actuator Dispatch Card -->
+            <div class="card" style="border: 1px solid rgba(14, 165, 233, 0.4); background: rgba(12, 74, 110, 0.12);">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px;">
+                    <div style="display: flex; align-items: center; gap: 8px;">
+                        <span style="font-size: 18px;">⚡</span>
+                        <div class="card-title" style="margin-bottom: 0;">High-Speed Strip Encoder Synchronizer &amp; Deterministic Actuator Dispatch</div>
+                    </div>
+                    <div style="display: flex; gap: 8px; align-items: center;">
+                        <span id="actuatorSyncBadge" style="font-size: 11px; padding: 4px 10px; border-radius: 9999px; background: rgba(14, 165, 233, 0.2); color: #38bdf8; font-weight: 700;">ENCODER SYNCED &bull; 1000 PULSES/M</span>
+                        <span id="actuatorSpeedBadge" style="font-size: 11px; padding: 4px 10px; border-radius: 9999px; background: rgba(34, 197, 94, 0.2); color: var(--success); font-weight: 700;">LINE SPEED: 600.0 m/min (10.0 m/s)</span>
+                    </div>
+                </div>
+
+                <!-- Actuator Telemetry Metrics Grid -->
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid var(--border); margin-bottom: 14px;">
+                    <div>
+                        <div style="font-size: 11px; color: var(--text-muted);">Current Strip Position</div>
+                        <div style="font-size: 18px; font-weight: 700; color: #38bdf8;" id="actuatorStripPos">0.0 m</div>
+                        <div style="font-size: 10px; color: var(--text-muted);">Quadrature Rotary Tracking</div>
+                    </div>
+                    <div>
+                        <div style="font-size: 11px; color: var(--text-muted);">In-Transit Flaws</div>
+                        <div style="font-size: 18px; font-weight: 700; color: #fbbf24;" id="actuatorActiveFlaws">0 Flaws</div>
+                        <div style="font-size: 10px; color: var(--text-muted);">Active FIFO Conveyor Queue</div>
+                    </div>
+                    <div>
+                        <div style="font-size: 11px; color: var(--text-muted);">Actuators Triggered</div>
+                        <div style="font-size: 18px; font-weight: 700; color: #34d399;" id="actuatorTotalFired">0 Fired</div>
+                        <div style="font-size: 10px; color: var(--text-muted);">0 Missed (&lt;0.01%)</div>
+                    </div>
+                    <div>
+                        <div style="font-size: 11px; color: var(--text-muted);">Positional Accuracy</div>
+                        <div style="font-size: 18px; font-weight: 700; color: #c084fc;" id="actuatorMeanAccuracy">&plusmn;1.4 mm</div>
+                        <div style="font-size: 10px; color: var(--text-muted);">Valve Lead: 8 - 18ms Comp</div>
+                    </div>
+                </div>
+
+                <!-- Strip Conveyor Actuator Station Layout Visualization -->
+                <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-bottom: 14px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px;">
+                        <span style="font-size: 12px; font-weight: 600; color: var(--text-main);">Downstream Actuator Physical Stations (Distance from Vision Sensor)</span>
+                        <div style="display: flex; gap: 8px;">
+                            <button class="btn" onclick="runActuatorSimulation()" style="padding: 5px 12px; font-size: 12px; background: #0284c7;">🚀 Simulate Strip Transit &amp; Actuators</button>
+                        </div>
+                    </div>
+
+                    <!-- Visual Conveyor Rail -->
+                    <div style="position: relative; height: 70px; background: rgba(30, 41, 59, 0.7); border-radius: 6px; border: 1px solid #334155; margin-bottom: 10px; display: flex; align-items: center; padding: 0 16px;">
+                        <!-- Center Rail line -->
+                        <div style="position: absolute; left: 16px; right: 16px; height: 4px; background: #475569; border-radius: 2px;"></div>
+
+                        <!-- Station Markers -->
+                        <div style="position: absolute; left: 5%; text-align: center;">
+                            <div style="width: 12px; height: 12px; border-radius: 50%; background: #60a5fa; margin: 0 auto; box-shadow: 0 0 8px #60a5fa;"></div>
+                            <div style="font-size: 10px; font-weight: 700; color: #60a5fa; margin-top: 4px;">CAMERA</div>
+                            <div style="font-size: 9px; color: var(--text-muted);">0.0m</div>
+                        </div>
+
+                        <div style="position: absolute; left: 24%; text-align: center;">
+                            <div id="ledMarker" style="width: 12px; height: 12px; border-radius: 50%; background: #fb923c; margin: 0 auto; transition: all 0.3s;"></div>
+                            <div style="font-size: 10px; font-weight: 700; color: #fb923c; margin-top: 4px;">PAINT SPRAY</div>
+                            <div style="font-size: 9px; color: var(--text-muted);">4.5m</div>
+                        </div>
+
+                        <div style="position: absolute; left: 45%; text-align: center;">
+                            <div id="ledProbe" style="width: 12px; height: 12px; border-radius: 50%; background: #a855f7; margin: 0 auto; transition: all 0.3s;"></div>
+                            <div style="font-size: 10px; font-weight: 700; color: #a855f7; margin-top: 4px;">UT PROBE</div>
+                            <div style="font-size: 9px; color: var(--text-muted);">9.2m</div>
+                        </div>
+
+                        <div style="position: absolute; left: 68%; text-align: center;">
+                            <div id="ledGate" style="width: 12px; height: 12px; border-radius: 50%; background: #ef4444; margin: 0 auto; transition: all 0.3s;"></div>
+                            <div style="font-size: 10px; font-weight: 700; color: #ef4444; margin-top: 4px;">SCRAP DIVERTER</div>
+                            <div style="font-size: 9px; color: var(--text-muted);">14.8m</div>
+                        </div>
+
+                        <div style="position: absolute; left: 92%; text-align: center;">
+                            <div id="ledShear" style="width: 12px; height: 12px; border-radius: 50%; background: #10b981; margin: 0 auto; transition: all 0.3s;"></div>
+                            <div style="font-size: 10px; font-weight: 700; color: #10b981; margin-top: 4px;">FLYING SHEAR</div>
+                            <div style="font-size: 9px; color: var(--text-muted);">21.5m</div>
+                        </div>
+                    </div>
+
+                    <!-- Simulation Log / Event Table -->
+                    <div id="actuatorEventsContainer" style="display: none; margin-top: 10px;">
+                        <div style="font-size: 11px; font-weight: 600; color: var(--text-muted); margin-bottom: 6px;">Recent Deterministic Firing Events</div>
+                        <div style="max-height: 140px; overflow-y: auto; font-size: 11px; font-family: monospace;">
+                            <table style="width: 100%; border-collapse: collapse;">
+                                <thead>
+                                    <tr style="color: var(--text-muted); border-bottom: 1px solid var(--border);">
+                                        <th style="padding: 4px; text-align: left;">EVENT ID</th>
+                                        <th style="padding: 4px; text-align: left;">STATION</th>
+                                        <th style="padding: 4px; text-align: left;">FLAW ID</th>
+                                        <th style="padding: 4px; text-align: left;">TARGET (M)</th>
+                                        <th style="padding: 4px; text-align: left;">ERROR (MM)</th>
+                                        <th style="padding: 4px; text-align: left;">LEAD COMP</th>
+                                        <th style="padding: 4px; text-align: left;">STATUS</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="actuatorEventsBody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
             <div class="card">
                 <div style="display: flex; justify-content: space-between; align-items: center;">
                     <div class="card-title">Historical Defect Audit Trail</div>
@@ -1147,7 +1253,8 @@
                     rcaDiagRes, rcaOrdersRes, ledgerStatusRes, ledgerBlocksRes,
                     twinGeoRes, twinProfRes, twinPlanRes, anomalyStatsRes, novelFlawsRes,
                     multicamStatusRes, multicamConfigRes,
-                    thermalStatusRes, thermalProfileRes
+                    thermalStatusRes, thermalProfileRes,
+                    actuatorStatusRes
                 ] = await Promise.all([
                     fetch("/audit/stats/summary"),
                     fetch(defectsUrl),
@@ -1174,7 +1281,8 @@
                     fetch("/multicam/status"),
                     fetch("/multicam/rig-config"),
                     fetch("/thermal/status"),
-                    fetch("/thermal/profile")
+                    fetch("/thermal/profile"),
+                    fetch("/actuators/status")
                 ]);
                 const stats = await statsRes.json();
                 const logs = await logsRes.json();
@@ -1198,6 +1306,7 @@
                 const multicamConfig = await multicamConfigRes.json();
                 const thermalStatus = await thermalStatusRes.json();
                 const thermalProfile = await thermalProfileRes.json();
+                const actuatorStatus = await actuatorStatusRes.json();
 
                 document.getElementById('auditTotal').innerText = stats.total_inspections;
                 document.getElementById('auditYield').innerText = stats.quality_yield_percent + "%";
@@ -1693,6 +1802,34 @@
                         tsfc.innerText = `${thermalStatus.total_thermal_scans} Scans Evaluated`;
                     }
                 }
+
+                // Populate High-Speed Strip Encoder & Actuator Sync Telemetry
+                if (actuatorStatus) {
+                    const asb = document.getElementById('actuatorSyncBadge');
+                    if (asb) {
+                        asb.innerText = `ENCODER SYNCED • ${actuatorStatus.encoder_resolution_pulses_per_m} PULSES/M`;
+                    }
+                    const aspb = document.getElementById('actuatorSpeedBadge');
+                    if (aspb) {
+                        aspb.innerText = `LINE SPEED: ${actuatorStatus.current_speed_mpm.toFixed(1)} m/min (${actuatorStatus.current_speed_mps.toFixed(1)} m/s)`;
+                    }
+                    const asp = document.getElementById('actuatorStripPos');
+                    if (asp) {
+                        asp.innerText = `${actuatorStatus.current_strip_position_m.toFixed(1)} m`;
+                    }
+                    const aaf = document.getElementById('actuatorActiveFlaws');
+                    if (aaf) {
+                        aaf.innerText = `${actuatorStatus.active_in_transit_flaws_count} Flaws`;
+                    }
+                    const atf = document.getElementById('actuatorTotalFired');
+                    if (atf) {
+                        atf.innerText = `${actuatorStatus.total_triggers_fired} Fired`;
+                    }
+                    const ama = document.getElementById('actuatorMeanAccuracy');
+                    if (ama) {
+                        ama.innerText = `±${actuatorStatus.mean_positional_accuracy_mm.toFixed(1)} mm`;
+                    }
+                }
             } catch (err) {
                 console.error("Failed to load audit logs:", err);
             }
@@ -1862,6 +1999,66 @@
             } catch (err) {
                 console.error("Thermal scan failed:", err);
                 if (placeholder) placeholder.innerText = "Thermal scan failed: " + err.message;
+            }
+        }
+
+        async function runActuatorSimulation() {
+            try {
+                const res = await fetch("/actuators/simulate-transit", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        transit_distance_m: 35.0,
+                        nominal_speed_mpm: 600.0,
+                        inject_flaw_count: 3
+                    })
+                });
+                if (!res.ok) {
+                    alert("Actuator simulation request failed.");
+                    return;
+                }
+                const data = await res.json();
+
+                // Flash the station LEDs in sequence
+                const flashLED = (id, color, delay) => {
+                    setTimeout(() => {
+                        const el = document.getElementById(id);
+                        if (el) {
+                            el.style.boxShadow = `0 0 16px ${color}`;
+                            el.style.transform = "scale(1.4)";
+                            setTimeout(() => {
+                                el.style.boxShadow = "none";
+                                el.style.transform = "scale(1.0)";
+                            }, 450);
+                        }
+                    }, delay);
+                };
+
+                flashLED("ledMarker", "#fb923c", 200);
+                flashLED("ledProbe", "#a855f7", 550);
+                flashLED("ledGate", "#ef4444", 900);
+                flashLED("ledShear", "#10b981", 1250);
+
+                const container = document.getElementById("actuatorEventsContainer");
+                const tbody = document.getElementById("actuatorEventsBody");
+                if (container && tbody && data.actuation_events) {
+                    container.style.display = "block";
+                    tbody.innerHTML = data.actuation_events.slice(-8).map(ev => `
+                        <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
+                            <td style="padding: 4px; color: #38bdf8;">${ev.event_id.slice(-14)}</td>
+                            <td style="padding: 4px; font-weight: 600;">${ev.station_id}</td>
+                            <td style="padding: 4px; color: var(--text-muted);">${ev.flaw_id}</td>
+                            <td style="padding: 4px;">${ev.target_strip_meter.toFixed(2)}m</td>
+                            <td style="padding: 4px; color: ${Math.abs(ev.displacement_error_mm) < 5 ? '#34d399' : '#fbbf24'};">${ev.displacement_error_mm > 0 ? '+' : ''}${ev.displacement_error_mm.toFixed(1)}mm</td>
+                            <td style="padding: 4px; color: var(--text-muted);">${ev.valve_lead_compensated_ms.toFixed(0)}ms</td>
+                            <td style="padding: 4px;"><span style="color: #34d399; font-weight: 700;">TRIGGERED</span></td>
+                        </tr>
+                    `).join("");
+                }
+
+                loadAuditLogs();
+            } catch (err) {
+                console.error("Actuator simulation error:", err);
             }
         }
 

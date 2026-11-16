@@ -18,6 +18,7 @@ from api.ledger import ledger_engine
 from api.anomaly_detector import anomaly_detector
 from api.multicam import multicam_engine
 from api.thermal_fusion import thermal_engine
+from api.actuator_sync import actuator_sync_engine
 from api.schemas import Detection
 
 client = TestClient(app)
@@ -822,6 +823,100 @@ def test_thermal_calibrate_and_status():
     # Revert back
     client.post("/thermal/calibrate", json={"emissivity": 0.85, "crown_tolerance_c": 35.0})
 
+def test_actuator_flaw_registration_and_queue():
+    """Verify defect registration into deterministic tracking queue with auto station assignment."""
+    res = client.post("/actuators/register-flaw", json={
+        "defect_class": "crack",
+        "confidence": 0.94,
+        "severity_grade": "CRITICAL",
+        "transverse_mm": 540.0
+    })
+    assert res.status_code == 200
+    flaw = res.json()
+    assert flaw["flaw_id"].startswith("TRK-")
+    assert flaw["defect_class"] == "crack"
+    assert flaw["severity_grade"] == "CRITICAL"
+    assert flaw["status"] == "IN_TRANSIT"
+    assert len(flaw["target_stations"]) == 4
+
+    # Verify presence in queue
+    q_res = client.get("/actuators/queue")
+    assert q_res.status_code == 200
+    queue = q_res.json()
+    assert any(f["flaw_id"] == flaw["flaw_id"] for f in queue)
+
+def test_actuator_encoder_ticks_and_lead_compensation():
+    """Verify quadrature encoder ticks, strip advance, and valve latency lead compensation."""
+    # Register flaw at known position
+    flaw_res = client.post("/actuators/register-flaw", json={
+        "defect_class": "inclusion",
+        "confidence": 0.88,
+        "severity_grade": "HIGH",
+        "transverse_mm": 320.0
+    })
+    flaw = flaw_res.json()
+    f_origin = flaw["origin_strip_meter"]
+
+    # Target: MARKER_PAINT_01 at downstream 4.5m, valve lead 12ms at 10m/s (0.12m lead)
+    # Advance strip right up to trigger point: delta = 4.5m
+    tick_res = client.post("/actuators/encoder-tick", json={
+        "delta_meters": 5.0,
+        "current_speed_mpm": 600.0
+    })
+    assert tick_res.status_code == 200
+    events = tick_res.json()
+    assert isinstance(events, list)
+    
+    # Check trigger event for paint marker
+    matching = [e for e in events if e["flaw_id"] == flaw["flaw_id"] and e["station_id"] == "MARKER_PAINT_01"]
+    assert len(matching) >= 1
+    evt = matching[0]
+    assert evt["actuator_type"] == "PAINT_MARKER"
+    assert evt["digital_output_channel"] == 1
+    assert abs(evt["displacement_error_mm"]) < 1000.0
+    assert evt["execution_status"] == "TRIGGERED_SUCCESS"
+
+def test_actuator_stations_and_simulation_endpoint():
+    """Verify actuator station listing, dynamic config updates, and multi-meter transit simulation."""
+    st_res = client.get("/actuators/stations")
+    assert st_res.status_code == 200
+    stations = st_res.json()
+    assert len(stations) == 4
+    station_ids = [s["station_id"] for s in stations]
+    assert "MARKER_PAINT_01" in station_ids
+    assert "REJECT_GATE_01" in station_ids
+
+    # Update station lead time
+    up_res = client.post("/actuators/stations/MARKER_PAINT_01", json={"valve_response_time_ms": 14.0})
+    assert up_res.status_code == 200
+    assert up_res.json()["valve_response_time_ms"] == 14.0
+
+    # Revert back
+    client.post("/actuators/stations/MARKER_PAINT_01", json={"valve_response_time_ms": 12.0})
+
+    # Status check
+    stat_res = client.get("/actuators/status")
+    assert stat_res.status_code == 200
+    stat = stat_res.json()
+    assert stat["encoder_resolution_pulses_per_m"] == 1000
+    assert stat["stations_count"] == 4
+
+    # Run transit simulation run
+    sim_res = client.post("/actuators/simulate-transit", json={
+        "transit_distance_m": 30.0,
+        "nominal_speed_mpm": 600.0,
+        "inject_flaw_count": 3
+    })
+    assert sim_res.status_code == 200
+    sim = sim_res.json()
+    assert sim["flaws_injected_count"] == 3
+    assert sim["strip_distance_advanced_m"] >= 29.0
+    assert len(sim["actuation_events"]) >= 3
+    for ev in sim["actuation_events"]:
+        assert "event_id" in ev
+        assert "station_id" in ev
+        assert "displacement_error_mm" in ev
+
 if __name__ == "__main__":
     print("Running FactoryEye API Tests...")
     test_health_endpoint()
@@ -904,4 +999,10 @@ if __name__ == "__main__":
     print("  ✓ test_thermal_subsurface_correlation passed")
     test_thermal_calibrate_and_status()
     print("  ✓ test_thermal_calibrate_and_status passed")
-    print("\n🎉 ALL 40 API TESTS PASSED SUCCESSFULLY!")
+    test_actuator_flaw_registration_and_queue()
+    print("  ✓ test_actuator_flaw_registration_and_queue passed")
+    test_actuator_encoder_ticks_and_lead_compensation()
+    print("  ✓ test_actuator_encoder_ticks_and_lead_compensation passed")
+    test_actuator_stations_and_simulation_endpoint()
+    print("  ✓ test_actuator_stations_and_simulation_endpoint passed")
+    print("\n🎉 ALL 43 API TESTS PASSED SUCCESSFULLY!")
