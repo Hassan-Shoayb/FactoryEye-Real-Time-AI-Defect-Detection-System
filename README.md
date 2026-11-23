@@ -37,8 +37,20 @@ POST /predict
 
 ---
 
+## Documentation Hub
+
+Comprehensive engineering guides are available in the [`docs/`](docs/) directory:
+
+- 📐 [**Architecture Specification**](docs/ARCHITECTURE.md) — Enterprise ISA-95 mapping, subsystem data flows, and edge computing design.
+- 📡 [**Complete API Reference**](docs/API_GUIDE.md) — Exhaustive guide for all 43 REST endpoints with request/response schemas and curl examples.
+- 🚀 [**Production Deployment Guide**](docs/DEPLOYMENT.md) — Industrial Edge IPC sizing, Docker Compose, Kubernetes/K3s, and Prometheus monitoring.
+- 🔧 [**Hardware Setup & Sensor Calibration**](docs/HARDWARE_SETUP.md) — Optical lighting angles, thermal sensor alignment, encoder mounting, and actuator wiring.
+
+---
+
 ## Table of Contents
 
+- [Documentation Hub](#documentation-hub)
 - [Architecture](#architecture)
 - [Project Structure](#project-structure)
 - [Stack](#stack)
@@ -46,6 +58,16 @@ POST /predict
 - [Setup](#setup)
 - [Running the Project](#running-the-project)
 - [API Reference](#api-reference)
+  - [Core Defect Detection & Video Ingest](#post-predict)
+  - [Active Learning & Continuous Retraining](#get-active-learningqueue)
+  - [A/B Canary Model Governance](#get-canaryconfig--post-canaryconfig)
+  - [Automated Root Cause Analysis (RCA) & Work Orders](#get-rcadiagnostics)
+  - [Cryptographic Quality Audit Ledger](#get-ledgerstatus--get-ledgerverify)
+  - [Coil Digital Twin & Flying Shear-Cut Optimization](#get-digital-twincoil-geometry--get-digital-twindefect-profile)
+  - [Zero-Shot Edge Anomaly Detection & Novel Flaws](#zero-shot-edge-anomaly-detection--novel-flaw-discovery)
+  - [Multi-Camera Synchronized Array & Panoramic Seam Stitching](#multi-camera-synchronized-array--panoramic-seam-stitching)
+  - [Industrial Thermal & Radiometric IR Multimodal Fusion](#industrial-thermal--radiometric-ir-multimodal-fusion)
+  - [High-Speed Strip Encoder Synchronizer & Actuator Dispatch](#high-speed-strip-encoder-synchronizer--deterministic-actuator-dispatch)
 - [MLflow Experiment Tracking](#mlflow-experiment-tracking)
 - [Docker Deployment](#docker-deployment)
 - [Running Tests](#running-tests)
@@ -56,30 +78,48 @@ POST /predict
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                        Docker Compose                        │
-│                                                              │
-│   ┌──────────────────┐          ┌────────────────────────┐  │
-│   │   FastAPI (8000) │          │   MLflow UI (5000)     │  │
-│   │                  │          │                        │  │
-│   │  POST /predict   │          │  Experiment tracking   │  │
-│   │  POST /predict-  │          │  Model registry        │  │
-│   │        video     │          │  Artifact store        │  │
-│   │  GET  /health    │          │                        │  │
-│   └────────┬─────────┘          └────────────────────────┘  │
-│            │                                                  │
-│   ┌────────▼─────────┐                                       │
-│   │  inference.py    │  ← loads best.pt once at startup      │
-│   │  YOLO26 model    │  ← runs on CPU or GPU                 │
-│   └────────┬─────────┘                                       │
-│            │                                                  │
-│   ┌────────▼─────────┐                                       │
-│   │  alerts.py       │  ← Slack webhook, cooldown timer      │
-│   └──────────────────┘                                       │
-└─────────────────────────────────────────────────────────────┘
-
-Training pipeline (runs once, outside Docker):
-  data/processed/ → training/train.py → MLflow run → Model Registry → best.pt
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│                              FactoryEye Edge Architecture                              │
+├────────────────────────────────────────────────────────────────────────────────────────┤
+│                                                                                        │
+│   [Optical Cameras]           [Radiometric LWIR IR]         [Rotary Quadrature Pulse]  │
+│   (GigE / RTSP array)         (FLIR A655sc / Pyrometer)     (1000 pulses/m Encoder)    │
+│           │                               │                             │              │
+│           ▼                               ▼                             │              │
+│   ┌───────────────────────────────┬───────────────────────────────┐     │              │
+│   │ Multi-Camera Seam Stitching   │ Radiometric Emissivity Comp   │     │              │
+│   │ (api/multicam.py)             │ & Crown (api/thermal_fusion)  │     │              │
+│   └───────────────┬───────────────┴───────────────┬───────────────┘     │              │
+│                   │                               │                     │              │
+│                   ▼                               ▼                     │              │
+│   ┌───────────────────────────────────────────────────────────────┐     │              │
+│   │               Multi-Backend Inference Engine                  │     │              │
+│   │               (PyTorch .pt + ONNX Runtime .onnx)              │     │              │
+│   │   • YOLO26 Real-Time Object Detection                         │     │              │
+│   │   • Saliency Explainability Attention Overlays (/explain)     │     │              │
+│   │   • Zero-Shot FFT Spectral Residual Anomaly (/anomaly)        │     │              │
+│   │   • A/B Canary Traffic Router (api/canary.py)                 │     │              │
+│   └───────────────────────────────┬───────────────────────────────┘     │              │
+│                                   │                                     │              │
+│                                   ▼                                     ▼              │
+│   ┌──────────────────────────────────────────────────────────────────────────────┐     │
+│   │      High-Speed Strip Encoder Synchronizer & Deterministic Actuator Sync     │◄────┘
+│   │      (api/actuator_sync.py) — Valve-Lead Compensation & Tracking Queue       │     │
+│   └──────┬──────────────────────┬───────────────────────┬─────────────────┬──────┘     │
+│          │                      │                       │                 │            │
+│          ▼                      ▼                       ▼                 ▼            │
+│    [Paint Marker]         [UT Probe]             [Scrap Diverter]   [Flying Shear]     │
+│       (L=4.5m)               (L=9.2m)                (L=14.8m)         (L=21.5m)       │
+│                                                                                        │
+│   ┌──────────────────────────────────────────────────────────────────────────────┐     │
+│   │                      Operational Intelligence & QA MLOps                     │     │
+│   │  • Coil Digital Twin 3D/2.5D Surface Topology & Shear Plan (api/digital_twin)│     │
+│   │  • Cryptographic Quality Audit Ledger with Merkle Tree Proof (api/ledger.py) │     │
+│   │  • Automated Root Cause Analysis (RCA) & CMMS Work Orders (api/rca.py)       │     │
+│   │  • Continuous Retraining Orchestrator with SLA Regression Gates (api/retrain)│     │
+│   │  • Prometheus Metrics Telemetry (/metrics) & Industrial MQTT Publisher       │     │
+│   └──────────────────────────────────────────────────────────────────────────────┘     │
+└────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -88,6 +128,12 @@ Training pipeline (runs once, outside Docker):
 
 ```
 defect-detection/
+│
+├── docs/
+│   ├── ARCHITECTURE.md         # Enterprise ISA-95 architecture & subsystem data flows
+│   ├── API_GUIDE.md            # Complete reference for all 43 REST endpoints & curl examples
+│   ├── DEPLOYMENT.md           # Production edge IPC, Docker Compose & Kubernetes operations
+│   └── HARDWARE_SETUP.md       # Camera, lighting, encoder & actuator mechanical calibration
 │
 ├── data/
 │   ├── raw/                    # Original Roboflow download — never modified
