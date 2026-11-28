@@ -45,6 +45,9 @@ Comprehensive engineering guides are available in the [`docs/`](docs/) directory
 - 📡 [**Complete API Reference**](docs/API_GUIDE.md) — Exhaustive guide for all 43 REST endpoints with request/response schemas and curl examples.
 - 🚀 [**Production Deployment Guide**](docs/DEPLOYMENT.md) — Industrial Edge IPC sizing, Docker Compose, Kubernetes/K3s, and Prometheus monitoring.
 - 🔧 [**Hardware Setup & Sensor Calibration**](docs/HARDWARE_SETUP.md) — Optical lighting angles, thermal sensor alignment, encoder mounting, and actuator wiring.
+- 🔄 [**Industrial MLOps & Continuous Learning**](docs/MLOPS_GUIDE.md) — Closed-loop active learning, statistical drift monitoring (PSI/KS), automated retraining, and A/B canary governance.
+- 🛠️ [**Edge Troubleshooting & Operations**](docs/TROUBLESHOOTING.md) — Field diagnostic procedures, MTU/GigE frame drops, NUC shutter drift, actuator jitter, and latency remediation.
+- 💻 [**Developer & Contributor Guide**](docs/DEVELOPMENT.md) — Local development setup, test suite execution, Pydantic contracts, and extension workflows.
 
 ---
 
@@ -133,7 +136,10 @@ defect-detection/
 │   ├── ARCHITECTURE.md         # Enterprise ISA-95 architecture & subsystem data flows
 │   ├── API_GUIDE.md            # Complete reference for all 43 REST endpoints & curl examples
 │   ├── DEPLOYMENT.md           # Production edge IPC, Docker Compose & Kubernetes operations
-│   └── HARDWARE_SETUP.md       # Camera, lighting, encoder & actuator mechanical calibration
+│   ├── HARDWARE_SETUP.md       # Camera, lighting, encoder & actuator mechanical calibration
+│   ├── MLOPS_GUIDE.md          # Continuous learning, drift, active learning, canary
+│   ├── TROUBLESHOOTING.md      # Field diagnostic symptom trees and remediation
+│   └── DEVELOPMENT.md          # Local setup, testing, and contribution guide
 │
 ├── data/
 │   ├── raw/                    # Original Roboflow download — never modified
