@@ -125,3 +125,17 @@ FactoryEye bridges the operational technology (OT) environment of industrial rol
 - **Side-by-Side SLA Telemetry**: Measures throughput, P95 latency, and defect discovery rates between Champion and Challenger models.
 - **Emergency Rollback & Zero-Downtime Promotion**: Instant one-click rollback or zero-downtime promotion.
 - **Automated Retraining Orchestrator**: Triggers automated fine-tuning, benchmarks against SLA latency and mAP regression gates, and auto-mounts passing weights into the Canary router.
+
+---
+
+## 3. Related Enterprise Documentation
+
+- 📡 [**Complete REST API Reference**](API_GUIDE.md) — 43-endpoint interface specification with JSON schemas and curl commands.
+- 🚀 [**Production Deployment & Operations Guide**](DEPLOYMENT.md) — Edge IPC sizing, Docker Compose, Kubernetes/K3s, and Prometheus monitoring.
+- 🔧 [**Industrial Hardware Setup & Sensor Calibration**](HARDWARE_SETUP.md) — Optical lighting angles, thermal sensor alignment, encoder mounting, and actuator wiring.
+- 🔄 [**Industrial MLOps & Continuous Learning Guide**](MLOPS_GUIDE.md) — Active learning, statistical drift monitoring (PSI/KS), and continuous retraining.
+- 🛠️ [**Industrial Edge Operations & Troubleshooting Manual**](TROUBLESHOOTING.md) — Field diagnostic trees, GigE buffer tuning, thermal calibration, and actuator jitter remediation.
+- 💻 [**Developer & Contributor Guide**](DEVELOPMENT.md) — Local development setup, test execution, schema contracts, and extension workflows.
+- 📋 [**Industrial Commissioning & SAT Manual**](COMMISSIONING_GUIDE.md) — 4-stage commissioning gateway, Site Acceptance Testing (SAT), and handover protocols.
+- 🛡️ [**Industrial Cybersecurity & Quality Compliance**](SECURITY_COMPLIANCE.md) — IEC 62443 network zoning, Purdue model, SHA-256 Merkle ledger, and ISO 9001 certificates.
+- ⚡ [**Edge Performance & Latency Benchmarks**](PERFORMANCE_BENCHMARKS.md) — Sub-millisecond pipeline latency breakdowns, hardware tiers, and ONNX/TensorRT profiling.

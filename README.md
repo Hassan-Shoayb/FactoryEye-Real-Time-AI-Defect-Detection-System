@@ -48,6 +48,9 @@ Comprehensive engineering guides are available in the [`docs/`](docs/) directory
 - 🔄 [**Industrial MLOps & Continuous Learning**](docs/MLOPS_GUIDE.md) — Closed-loop active learning, statistical drift monitoring (PSI/KS), automated retraining, and A/B canary governance.
 - 🛠️ [**Edge Troubleshooting & Operations**](docs/TROUBLESHOOTING.md) — Field diagnostic procedures, MTU/GigE frame drops, NUC shutter drift, actuator jitter, and latency remediation.
 - 💻 [**Developer & Contributor Guide**](docs/DEVELOPMENT.md) — Local development setup, test suite execution, Pydantic contracts, and extension workflows.
+- 📋 [**Industrial Commissioning & SAT Manual**](docs/COMMISSIONING_GUIDE.md) — 4-stage commissioning gateway, Site Acceptance Testing (SAT), and handover protocols.
+- 🛡️ [**Cybersecurity & Quality Compliance**](docs/SECURITY_COMPLIANCE.md) — IEC 62443 network zoning, Purdue model, SHA-256 Merkle ledger, and ISO 9001 certificates.
+- ⚡ [**Edge Performance & Latency Benchmarks**](docs/PERFORMANCE_BENCHMARKS.md) — Sub-millisecond pipeline latency breakdowns, hardware tiers, and ONNX/TensorRT profiling.
 
 ---
 
@@ -139,7 +142,10 @@ defect-detection/
 │   ├── HARDWARE_SETUP.md       # Camera, lighting, encoder & actuator mechanical calibration
 │   ├── MLOPS_GUIDE.md          # Continuous learning, drift, active learning, canary
 │   ├── TROUBLESHOOTING.md      # Field diagnostic symptom trees and remediation
-│   └── DEVELOPMENT.md          # Local setup, testing, and contribution guide
+│   ├── DEVELOPMENT.md          # Local setup, testing, and contribution guide
+│   ├── COMMISSIONING_GUIDE.md  # 4-stage commissioning protocol and SAT acceptance checklist
+│   ├── SECURITY_COMPLIANCE.md  # IEC 62443 network zones, Merkle ledger & ISO compliance
+│   └── PERFORMANCE_BENCHMARKS.md # Latency breakdowns across edge hardware tiers & backends
 │
 ├── data/
 │   ├── raw/                    # Original Roboflow download — never modified
