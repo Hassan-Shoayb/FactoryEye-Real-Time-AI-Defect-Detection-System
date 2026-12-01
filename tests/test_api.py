@@ -2,26 +2,99 @@ import io
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import cv2
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
+import api.canary
+import api.digital_twin
+import api.inference
+import api.main
+import api.rca
+import api.retrain
 from api.main import app
-from api.config import API_VERSION
-from api.database import audit_db
-from api.drift import drift_monitor
-from api.canary import canary_router
-from api.ledger import ledger_engine
-from api.anomaly_detector import anomaly_detector
-from api.multicam import multicam_engine
-from api.thermal_fusion import thermal_engine
-from api.actuator_sync import actuator_sync_engine
+from api.config import API_VERSION, DEFECT_CLASSES
+from api.database import DefectAuditDatabase
+from api.drift import DataDriftMonitor
+from api.canary import CanaryRouter
+from api.ledger import CryptographicLedgerEngine
+from api.anomaly_detector import ZeroShotAnomalyDetector
+from api.multicam import MultiCameraFusionEngine
+from api.thermal_fusion import ThermalMultimodalFusionEngine
+from api.actuator_sync import ActuatorSyncEngine
+from api.metrics import MetricsCollector
+from api.alerts import AlertManager
 from api.schemas import Detection
 
-client = TestClient(app)
+client: TestClient
+engine: api.inference.YOLOInferenceEngine
+audit_db: DefectAuditDatabase
+drift_monitor: DataDriftMonitor
+canary_router: CanaryRouter
+ledger_engine: CryptographicLedgerEngine
+anomaly_detector: ZeroShotAnomalyDetector
+multicam_engine: MultiCameraFusionEngine
+thermal_engine: ThermalMultimodalFusionEngine
+
+
+class LabeledFixtureDetector:
+    names = dict(enumerate(DEFECT_CLASSES))
+
+    def __init__(self, path, task):
+        self.task = task
+
+    def predict(self, frame, conf=0.25, **kwargs):
+        mask = cv2.inRange(frame, (0, 0, 255), (0, 0, 255))
+        boxes = []
+        if mask.any() and conf <= 0.95:
+            x, y, width, height = cv2.boundingRect(mask)
+            boxes.append(SimpleNamespace(xyxy=[[x, y, x + width, y + height]],
+                                         conf=[0.95], cls=[DEFECT_CLASSES.index("scratches")]))
+        return [SimpleNamespace(boxes=boxes)]
+
+
+@pytest.fixture(autouse=True)
+def fresh_api(tmp_path, monkeypatch):
+    monkeypatch.setenv("FACTORYEYE_ADMIN_TOKEN", "test-admin-token")
+    monkeypatch.setattr(api.inference, "YOLO", LabeledFixtureDetector)
+    checkpoint = tmp_path / "champion.pt"
+    checkpoint.write_bytes(b"labeled fixture champion")
+    model = api.inference.YOLOInferenceEngine(str(checkpoint))
+    db = DefectAuditDatabase(tmp_path / "audit.db")
+    router = CanaryRouter(champion_engine=model)
+    fixtures = {
+        "engine": model,
+        "audit_db": db,
+        "drift_monitor": DataDriftMonitor(queue_dir=tmp_path / "active_learning_queue"),
+        "canary_router": router,
+        "ledger_engine": CryptographicLedgerEngine(database=db, secret_key="test-ledger-key"),
+        "anomaly_detector": ZeroShotAnomalyDetector(data_dir=str(tmp_path)),
+        "multicam_engine": MultiCameraFusionEngine(),
+        "thermal_engine": ThermalMultimodalFusionEngine(),
+        "actuator_sync_engine": ActuatorSyncEngine(),
+        "rca_engine": api.rca.RootCauseAnalysisEngine(),
+        "digital_twin_engine": api.digital_twin.CoilDigitalTwinEngine(),
+        "retraining_orchestrator": api.retrain.ContinuousRetrainingOrchestrator(
+            curated_dir=tmp_path / "curated_training_set", runs_dir=tmp_path / "runs"),
+        "metrics_collector": MetricsCollector(),
+        "alert_manager": AlertManager(webhook_url=None),
+    }
+    for name, value in fixtures.items():
+        monkeypatch.setattr(api.main, name, value)
+        monkeypatch.setitem(globals(), name, value)
+    monkeypatch.setattr(api.rca, "audit_db", db)
+    monkeypatch.setattr(api.digital_twin, "audit_db", db)
+    monkeypatch.setattr(api.retrain, "canary_router", router)
+
+    with TestClient(app, headers={"Authorization": "Bearer test-admin-token"}) as test_client:
+        monkeypatch.setitem(globals(), "client", test_client)
+        yield
 
 def create_synthetic_image_bytes(width: int = 300, height: int = 300) -> bytes:
     img = np.random.randint(100, 180, (height, width, 3), dtype=np.uint8)
@@ -37,6 +110,69 @@ def test_health_endpoint():
     assert "model_loaded" in data
     assert "model_path" in data
     assert data["version"] == API_VERSION
+
+
+def test_readiness_and_inspection_fail_closed():
+    assert client.get("/ready").json()["model_sha256"] == engine.model_sha256
+    engine.model_loaded = False
+    assert client.get("/health").status_code == 200
+    ready = client.get("/ready")
+    assert ready.status_code == 503
+    assert ready.json()["status"] == "unavailable"
+
+    payload = ("surface.jpg", create_synthetic_image_bytes(), "image/jpeg")
+    for route in ("/predict", "/explain", "/predict-video", "/thermal/inspect"):
+        response = client.post(route, files={"file": payload})
+        assert response.status_code == 503
+        assert "defect_detected" not in response.json()
+    assert client.post("/multicam/inspect", files={"file_left": payload, "file_right": payload}).status_code == 503
+    with pytest.raises(WebSocketDisconnect) as disconnect:
+        with client.websocket_connect("/ws/stream") as stream:
+            stream.receive_json()
+    assert disconnect.value.code == 1013
+    assert audit_db.get_summary_stats()["total_inspections"] == 0
+
+
+def test_detector_rejects_missing_mismatched_and_generic_checkpoints(tmp_path, monkeypatch):
+    (tmp_path / "yolov8n.pt").write_bytes(b"fallback should be ignored")
+    monkeypatch.chdir(tmp_path)
+    missing = api.inference.YOLOInferenceEngine("missing.pt")
+    assert not missing.model_loaded
+    assert missing.model_path == "missing.pt"
+    mismatched = api.inference.YOLOInferenceEngine(engine.model_path, expected_sha256="0" * 64)
+    assert not mismatched.model_loaded
+
+    monkeypatch.setattr(LabeledFixtureDetector, "names", {0: "person"})
+    generic = api.inference.YOLOInferenceEngine("yolov8n.pt")
+    assert not generic.model_loaded
+
+
+def test_prediction_failure_never_records_a_pass(monkeypatch):
+    def failed_prediction(*args, **kwargs):
+        raise RuntimeError("backend failed")
+
+    monkeypatch.setattr(engine.model, "predict", failed_prediction)
+    response = client.post("/predict?batch_id=COIL-19",
+                           files={"file": ("surface.jpg", create_synthetic_image_bytes(), "image/jpeg")})
+    assert response.status_code == 503
+    assert audit_db.get_summary_stats(batch_id="COIL-19")["total_inspections"] == 0
+
+
+def test_live_stream_records_clean_frames_and_checkpoint_identity():
+    frame = np.full((100, 100, 3), 120, dtype=np.uint8)
+    with client.websocket_connect("/ws/stream?batch_id=COIL-18&station_id=CAM-2") as stream:
+        stream.send_text(engine.encode_frame_to_base64(frame))
+        result = stream.receive_json()
+    assert result["defect_detected"] is False
+    assert result["model_sha256"] == engine.model_sha256
+    assert audit_db.get_summary_stats(batch_id="COIL-18", station_id="CAM-2")["clean_inspections"] == 1
+
+
+def test_sensitive_routes_require_administrator():
+    for route in ("/canary/promote", "/retrain/trigger", "/ledger/seal", "/actuators/encoder-tick"):
+        response = client.post(route, json={}, headers={"Authorization": "Bearer invalid-test-token"})
+        assert response.status_code == 401
+    assert client.get("/canary/config").status_code == 200
 
 def test_prometheus_metrics_endpoint():
     response = client.get("/metrics")
@@ -102,30 +238,41 @@ def test_system_hardware_info_endpoint():
     assert "backend_type" in data
 
 def test_defect_roi_crop_endpoint():
-    """Verify /audit/defects/{id}/crop returns a cropped flaw thumbnail."""
-    # Ensure at least one defect record exists
-    insp_id = audit_db.log_inspection(
+    """A thumbnail comes from the inspected frame, while legacy evidence can be unavailable."""
+    frame = np.full((240, 320, 3), (80, 175, 30), dtype=np.uint8)
+    audit_db.log_inspection(
         defect_count=1,
-        detections=[{"label": "scratches", "confidence": 0.88, "bbox": [40, 40, 180, 180]}],
+        detections=[{"label": "scratches", "confidence": 0.88, "bbox": [50, 40, 100, 90]}],
         inference_ms=12.5,
         source="ROI Unit Test",
-        station_id="TEST_STATION"
+        station_id="TEST_STATION",
+        batch_id="ROI-BATCH",
+        frame=frame,
+        model_sha256="a" * 64,
     )
-    records, total = audit_db.query_defects(limit=1, offset=0)
-    assert total > 0
-    defect_id = records[0]["id"]
+    record = client.get("/audit/defects", params={"batch_id": "ROI-BATCH"}).json()["records"][0]
+    assert record["model_sha256"] == "a" * 64
 
-    response = client.get(f"/audit/defects/{defect_id}/crop")
+    response = client.get(f"/audit/defects/{record['id']}/crop")
     assert response.status_code == 200
     assert "image/jpeg" in response.headers.get("content-type", "")
-    assert len(response.content) > 100
+    crop = cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR)
+    assert crop.shape == (100, 100, 3)
+    np.testing.assert_allclose(crop[50, 50], frame[65, 75], atol=3)
+
+    audit_db.log_inspection(1, [{"label": "inclusion", "confidence": 0.9, "bbox": [0, 0, 30, 30]}], 10)
+    legacy = audit_db.query_defects(limit=1)[0][0]
+    assert client.get(f"/audit/defects/{legacy['id']}/crop").status_code == 404
 
 def test_quality_certificate_endpoint():
-    """Verify /audit/certificate returns printable compliance sheet."""
-    response = client.get("/audit/certificate?batch_id=TEST-BATCH-01")
+    audit_db.log_inspection(0, [], 5, batch_id="OTHER-BATCH")
+    response = client.get("/audit/certificate", params={"batch_id": "UNRECORDED <batch>"})
     assert response.status_code == 200
     assert "text/html" in response.headers.get("content-type", "")
-    assert "FactoryEye Quality Compliance Certificate" in response.text
+    assert "FactoryEye Quality Inspection Certificate" in response.text
+    assert "NO INSPECTIONS RECORDED" in response.text
+    assert "No ledger seal recorded for this scope" in response.text
+    assert "UNRECORDED &lt;batch&gt;" in response.text
 
 def test_explainability_heatmap_endpoint():
     img_bytes = create_synthetic_image_bytes()
@@ -152,6 +299,34 @@ def test_predict_image_success():
     assert "defect_coverage_percent" in data
     assert "action_recommendation" in data
     assert "inference_ms" in data
+
+@pytest.mark.parametrize("bbox", [(25, 20, 68, 36), None])
+def test_predict_labeled_fixture_persists_the_inspection(bbox):
+    image = np.full((100, 100, 3), 120, dtype=np.uint8)
+    if bbox:
+        x1, y1, x2, y2 = bbox
+        image[y1:y2, x1:x2] = (0, 0, 255)
+    success, png = cv2.imencode(".png", image)
+    assert success
+    response = client.post("/predict?batch_id=COIL-17&station_id=QA-2&return_annotated=false",
+                           files={"file": ("steel-fixture.png", png.tobytes(), "image/png")})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["model_sha256"] == engine.model_sha256
+    assert result["defect_detected"] is bool(bbox)
+    summary = client.get("/audit/stats/summary?batch_id=COIL-17&station_id=QA-2").json()
+    assert summary["total_inspections"] == 1
+    assert summary["defective_inspections"] == int(bool(bbox))
+    if not bbox:
+        assert result["detections"] == []
+        return
+    assert result["detections"] == [{"label": "scratches", "confidence": 0.95, "bbox": list(bbox)}]
+    record = client.get("/audit/defects?batch_id=COIL-17&station_id=QA-2").json()["records"][0]
+    assert record["model_sha256"] == engine.model_sha256
+    crop = client.get(f"/audit/defects/{record['id']}/crop")
+    assert crop.status_code == 200
+    assert crop.headers["content-type"] == "image/jpeg"
+
 
 def test_predict_rejects_non_image():
     files = {"file": ("test.txt", b"This is not an image", "text/plain")}
@@ -242,7 +417,7 @@ def test_canary_config_endpoints():
 
     # 2. Update config dynamically
     update_payload = {
-        "enabled": True,
+        "enabled": False,
         "canary_percentage": 30.0,
         "champion_name": "Champion-Primary-v1",
         "canary_name": "Canary-Candidate-v2"
@@ -250,13 +425,12 @@ def test_canary_config_endpoints():
     post_res = client.post("/canary/config", json=update_payload)
     assert post_res.status_code == 200
     new_cfg = post_res.json()
-    assert new_cfg["enabled"] is True
+    assert new_cfg["enabled"] is False
     assert new_cfg["canary_percentage"] == 30.0
     assert new_cfg["champion_name"] == "Champion-Primary-v1"
     assert new_cfg["canary_name"] == "Canary-Candidate-v2"
 
-    # Reset back to default
-    client.post("/canary/config", json={"enabled": False, "canary_percentage": 20.0})
+    assert client.post("/canary/config", json={"enabled": True}).status_code == 400
 
 def test_canary_routing_and_metrics():
     """Verify inference routing tagged with model_variant and /canary/metrics telemetry."""
@@ -285,10 +459,13 @@ def test_canary_routing_and_metrics():
     assert prom_res.status_code == 200
     assert 'factoryeye_canary_inferences_total{model_variant="champion"}' in prom_res.text
 
-def test_canary_rollback_and_promote():
+def test_canary_rollback_and_promote(tmp_path):
     """Verify emergency rollback kill-switch and candidate promotion."""
-    # 1. Configure and enable canary
-    client.post("/canary/config", json={"enabled": True, "canary_percentage": 50.0})
+    candidate = tmp_path / "candidate.pt"
+    candidate.write_bytes(b"labeled fixture candidate")
+    assert client.post("/canary/config", json={"canary_path": str(candidate)}).status_code == 200
+    assert client.post("/canary/promote").status_code == 400
+    canary_router.install_candidate(str(candidate), "NextGen-Model", 50.0, engine.model_path)
 
     # 2. Emergency rollback kill-switch
     roll_res = client.post("/canary/rollback")
@@ -298,22 +475,24 @@ def test_canary_rollback_and_promote():
     assert roll_data["config"]["enabled"] is False
     assert roll_data["config"]["canary_percentage"] == 0.0
 
-    # 3. Promotion without candidate returns 400
-    canary_router.canary_engine = None
-    prom_fail = client.post("/canary/promote")
-    assert prom_fail.status_code == 400
-
-    # 4. Attach valid candidate engine and test successful promotion
-    canary_router.canary_engine = canary_router.champion_engine
-    canary_router.canary_name = "NextGen-Model"
-    canary_router.canary_path = "training/runs/train/weights/best.pt"
-    
     prom_res = client.post("/canary/promote")
     assert prom_res.status_code == 200
     assert prom_res.json()["status"] == "success"
     current_cfg = client.get("/canary/config").json()
     assert "NextGen-Model" in current_cfg["champion_name"]
     assert current_cfg["enabled"] is False
+    assert client.get("/ready").json()["model_sha256"] != engine.model_sha256
+
+
+def test_canary_rollback_blocks_automatic_mount_from_an_earlier_job(tmp_path):
+    candidate = tmp_path / "candidate.pt"
+    candidate.write_bytes(b"labeled fixture candidate")
+    _, revision = canary_router.get_release_context()
+    assert client.post("/canary/rollback").status_code == 200
+    with pytest.raises(ValueError, match="changed during retraining"):
+        canary_router.install_candidate(str(candidate), "NextGen-Model", 50.0, engine.model_path,
+                                        expected_revision=revision)
+    assert not client.get("/canary/config").json()["enabled"]
 
 def test_retrain_curated_summary():
     """Verify /retrain/curated-summary returns pool counts and class distribution."""
@@ -328,7 +507,7 @@ def test_retrain_curated_summary():
     assert isinstance(data["class_distribution"], dict)
 
 def test_retrain_trigger_and_status():
-    """Verify triggering asynchronous retraining, polling progress, SLA gate check, and canary mount."""
+    """A dry run reports its status without claiming measured results or deploying."""
     payload = {
         "epochs": 3,
         "batch_size": 8,
@@ -359,8 +538,11 @@ def test_retrain_trigger_and_status():
     assert final_status is not None, "Retraining job did not finish within timeout"
     assert final_status["status"] == "COMPLETED"
     assert final_status["progress_percent"] == 100.0
-    assert final_status["gate_passed"] is True
-    assert final_status["canary_mounted"] is True
+    assert final_status["dry_run"] is True
+    assert final_status["gate_passed"] is None
+    assert final_status["map50"] is None
+    assert final_status["candidate_weights_path"] is None
+    assert final_status["canary_mounted"] is False
     assert len(final_status["logs"]) > 0
 
     # Test 404 for invalid job ID
@@ -369,12 +551,15 @@ def test_retrain_trigger_and_status():
 
 def test_retrain_jobs_list():
     """Verify /retrain/jobs lists all executed background jobs."""
+    created = client.post("/retrain/trigger", json={"dry_run": True})
+    assert created.status_code == 200
     res = client.get("/retrain/jobs")
     assert res.status_code == 200
     data = res.json()
     assert "total_jobs" in data
     assert "jobs" in data
-    assert data["total_jobs"] >= 1
+    assert data["total_jobs"] == 1
+    assert data["jobs"][0]["job_id"] == created.json()["job_id"]
     assert any(j["status"] == "COMPLETED" for j in data["jobs"])
 
 def test_rca_diagnostics_endpoint():
@@ -459,14 +644,14 @@ def test_ledger_status_and_blocks():
     assert "genesis_hash" in status_data
     assert "latest_block_hash" in status_data
     assert status_data["chain_integrity"] == "VALID"
-    assert status_data["block_height"] >= 1
+    assert status_data["block_height"] == 0
 
     blocks_res = client.get("/ledger/blocks")
     assert blocks_res.status_code == 200
     blocks_data = blocks_res.json()
     assert "total_blocks" in blocks_data
     assert "blocks" in blocks_data
-    assert blocks_data["total_blocks"] >= 2
+    assert blocks_data["total_blocks"] == 1
     genesis_block = blocks_data["blocks"][0]
     assert genesis_block["block_height"] == 0
     assert genesis_block["previous_hash"] == "0" * 64
@@ -474,8 +659,14 @@ def test_ledger_status_and_blocks():
     assert len(genesis_block["signature"]) == 64
 
 def test_ledger_seal_batch():
-    """Verify cryptographically sealing an inspection batch and embedding seal in ISO certificate."""
+    """Seal exactly the batch and station shown in the certificate."""
     test_batch_id = "BATCH-TEST-COIL-SEAL-01"
+    detection = {"label": "scratches", "confidence": 0.9, "bbox": [0, 0, 30, 30]}
+    other_detection = {"label": "inclusion", "confidence": 0.9, "bbox": [0, 0, 30, 30]}
+    audit_db.log_inspection(1, [detection], 9, batch_id=test_batch_id)
+    audit_db.log_inspection(0, [], 7, batch_id=test_batch_id)
+    audit_db.log_inspection(1, [other_detection], 9, station_id="STATION_02", batch_id=test_batch_id)
+    audit_db.log_inspection(1, [other_detection], 9, batch_id="OTHER-BATCH")
     seal_res = client.post("/ledger/seal", json={
         "batch_id": test_batch_id,
         "station_id": "STATION_01",
@@ -484,47 +675,48 @@ def test_ledger_seal_batch():
     assert seal_res.status_code == 200
     sealed_block = seal_res.json()
     assert sealed_block["batch_id"] == test_batch_id
-    assert sealed_block["block_height"] >= 2
+    assert sealed_block["station_id"] == "STATION_01"
+    assert sealed_block["block_height"] == 1
+    assert sealed_block["inspection_count"] == 2
+    assert sealed_block["record_count"] == 1
     assert len(sealed_block["block_hash"]) == 64
     assert len(sealed_block["merkle_root"]) == 64
     assert len(sealed_block["signature"]) == 64
 
     # Verify certificate now embeds cryptographic seal
-    cert_res = client.get(f"/audit/certificate?batch_id={test_batch_id}")
+    cert_res = client.get("/audit/certificate", params={"batch_id": test_batch_id, "station_id": "STATION_01"})
     assert cert_res.status_code == 200
     html_text = cert_res.text
-    assert "CRYPTOGRAPHIC QUALITY AUDIT LEDGER SEAL" in html_text
+    assert "Ledger seal verified" in html_text
     assert sealed_block["merkle_root"] in html_text
-    assert "IMMUTABLE HASH-CHAIN VERIFIED" in html_text
+    assert "scratches" in html_text
+    assert "inclusion" not in html_text
+    assert client.post("/ledger/seal", json={"batch_id": "UNKNOWN-BATCH"}).status_code == 404
 
 def test_ledger_tamper_verification():
-    """Verify end-to-end cryptographic verification traversal and tamper detection."""
-    # 1. Nominal state: chain should verify 100% clean
+    audit_db.log_inspection(0, [], 11, batch_id="SEALED-BATCH")
+    assert client.post("/ledger/seal", json={"batch_id": "SEALED-BATCH"}).status_code == 200
     verify_res = client.get("/ledger/verify")
     assert verify_res.status_code == 200
     verify_data = verify_res.json()
     assert verify_data["verified"] is True
     assert verify_data["chain_status"] == "CHAIN_IMMUTABLE_AND_VALID"
-    assert verify_data["total_blocks_verified"] >= 2
+    assert verify_data["total_blocks_verified"] == 2
     assert len(verify_data["findings"]) == 0
 
-    # 2. Tamper simulation: mutate a block hash in the chain and verify detection
-    target_block = ledger_engine.blocks[-1]
-    original_hash = target_block["block_hash"]
-    try:
-        target_block["block_hash"] = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-        tamper_res = client.get("/ledger/verify")
-        assert tamper_res.status_code == 200
-        tamper_data = tamper_res.json()
-        assert tamper_data["verified"] is False
-        assert tamper_data["chain_status"] == "TAMPER_DETECTED"
-        assert len(tamper_data["findings"]) > 0
-        assert any(f["block_height"] == target_block["block_height"] for f in tamper_data["findings"])
-    finally:
-        # Restore integrity
-        target_block["block_hash"] = original_hash
+    with audit_db.get_connection() as conn:
+        conn.execute("UPDATE inspection_events SET inference_ms = 80 WHERE batch_id = ?", ("SEALED-BATCH",))
+    tamper_res = client.get("/ledger/verify")
+    assert tamper_res.status_code == 200
+    tamper_data = tamper_res.json()
+    assert tamper_data["verified"] is False
+    assert tamper_data["chain_status"] == "TAMPER_DETECTED"
+    assert [finding["block_height"] for finding in tamper_data["findings"]] == [1]
+    cert = client.get("/audit/certificate", params={"batch_id": "SEALED-BATCH"})
+    assert "Ledger verification failed" in cert.text
 
-    # 3. Verify restored chain is valid again
+    with audit_db.get_connection() as conn:
+        conn.execute("UPDATE inspection_events SET inference_ms = 11 WHERE batch_id = ?", ("SEALED-BATCH",))
     clean_res = client.get("/ledger/verify")
     assert clean_res.status_code == 200
     assert clean_res.json()["verified"] is True
@@ -874,7 +1066,7 @@ def test_actuator_encoder_ticks_and_lead_compensation():
     assert evt["actuator_type"] == "PAINT_MARKER"
     assert evt["digital_output_channel"] == 1
     assert abs(evt["displacement_error_mm"]) < 1000.0
-    assert evt["execution_status"] == "TRIGGERED_SUCCESS"
+    assert evt["execution_status"] == "NOT_DISPATCHED"
 
 def test_actuator_stations_and_simulation_endpoint():
     """Verify actuator station listing, dynamic config updates, and multi-meter transit simulation."""
@@ -916,93 +1108,3 @@ def test_actuator_stations_and_simulation_endpoint():
         assert "event_id" in ev
         assert "station_id" in ev
         assert "displacement_error_mm" in ev
-
-if __name__ == "__main__":
-    print("Running FactoryEye API Tests...")
-    test_health_endpoint()
-    print("  ✓ test_health_endpoint passed")
-    test_prometheus_metrics_endpoint()
-    print("  ✓ test_prometheus_metrics_endpoint passed")
-    test_drift_stats_endpoint()
-    print("  ✓ test_drift_stats_endpoint passed")
-    test_audit_defects_and_summary_endpoints()
-    print("  ✓ test_audit_defects_and_summary_endpoints passed")
-    test_audit_export_endpoint()
-    print("  ✓ test_audit_export_endpoint passed")
-    test_audit_defect_trends_endpoint()
-    print("  ✓ test_audit_defect_trends_endpoint passed")
-    test_audit_stations_endpoint()
-    print("  ✓ test_audit_stations_endpoint passed")
-    test_system_hardware_info_endpoint()
-    print("  ✓ test_system_hardware_info_endpoint passed")
-    test_defect_roi_crop_endpoint()
-    print("  ✓ test_defect_roi_crop_endpoint passed")
-    test_quality_certificate_endpoint()
-    print("  ✓ test_quality_certificate_endpoint passed")
-    test_explainability_heatmap_endpoint()
-    print("  ✓ test_explainability_heatmap_endpoint passed")
-    test_predict_image_success()
-    print("  ✓ test_predict_image_success passed")
-    test_predict_rejects_non_image()
-    print("  ✓ test_predict_rejects_non_image passed")
-    test_predict_rejects_empty_file()
-    print("  ✓ test_predict_rejects_empty_file passed")
-    test_active_learning_queue_endpoint()
-    print("  ✓ test_active_learning_queue_endpoint passed")
-    test_active_learning_review_endpoint()
-    print("  ✓ test_active_learning_review_endpoint passed")
-    test_canary_config_endpoints()
-    print("  ✓ test_canary_config_endpoints passed")
-    test_canary_routing_and_metrics()
-    print("  ✓ test_canary_routing_and_metrics passed")
-    test_canary_rollback_and_promote()
-    print("  ✓ test_canary_rollback_and_promote passed")
-    test_retrain_curated_summary()
-    print("  ✓ test_retrain_curated_summary passed")
-    test_retrain_trigger_and_status()
-    print("  ✓ test_retrain_trigger_and_status passed")
-    test_retrain_jobs_list()
-    print("  ✓ test_retrain_jobs_list passed")
-    test_rca_diagnostics_endpoint()
-    print("  ✓ test_rca_diagnostics_endpoint passed")
-    test_rca_spatial_map_endpoint()
-    print("  ✓ test_rca_spatial_map_endpoint passed")
-    test_rca_work_orders_endpoints()
-    print("  ✓ test_rca_work_orders_endpoints passed")
-    test_ledger_status_and_blocks()
-    print("  ✓ test_ledger_status_and_blocks passed")
-    test_ledger_seal_batch()
-    print("  ✓ test_ledger_seal_batch passed")
-    test_ledger_tamper_verification()
-    print("  ✓ test_ledger_tamper_verification passed")
-    test_digital_twin_coil_geometry()
-    print("  ✓ test_digital_twin_coil_geometry passed")
-    test_digital_twin_defect_profile()
-    print("  ✓ test_digital_twin_defect_profile passed")
-    test_digital_twin_shear_cut_optimization()
-    print("  ✓ test_digital_twin_shear_cut_optimization passed")
-    test_anomaly_detect_endpoint()
-    print("  ✓ test_anomaly_detect_endpoint passed")
-    test_anomaly_stats_and_novel_pool()
-    print("  ✓ test_anomaly_stats_and_novel_pool passed")
-    test_anomaly_classify_and_promote()
-    print("  ✓ test_anomaly_classify_and_promote passed")
-    test_multicam_inspect_endpoint()
-    print("  ✓ test_multicam_inspect_endpoint passed")
-    test_multicam_seam_defect_fusion()
-    print("  ✓ test_multicam_seam_defect_fusion passed")
-    test_multicam_rig_config_and_status()
-    print("  ✓ test_multicam_rig_config_and_status passed")
-    test_thermal_inspect_endpoint()
-    print("  ✓ test_thermal_inspect_endpoint passed")
-    test_thermal_subsurface_correlation()
-    print("  ✓ test_thermal_subsurface_correlation passed")
-    test_thermal_calibrate_and_status()
-    print("  ✓ test_thermal_calibrate_and_status passed")
-    test_actuator_flaw_registration_and_queue()
-    print("  ✓ test_actuator_flaw_registration_and_queue passed")
-    test_actuator_encoder_ticks_and_lead_compensation()
-    print("  ✓ test_actuator_encoder_ticks_and_lead_compensation passed")
-    test_actuator_stations_and_simulation_endpoint()
-    print("  ✓ test_actuator_stations_and_simulation_endpoint passed")
-    print("\n🎉 ALL 43 API TESTS PASSED SUCCESSFULLY!")

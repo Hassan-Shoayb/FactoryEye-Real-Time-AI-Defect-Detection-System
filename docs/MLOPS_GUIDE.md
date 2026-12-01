@@ -63,135 +63,107 @@ FactoryEye is designed for zero-downtime continuous learning on edge processing 
 
 ---
 
-## 2. Statistical Data Drift Detection
+## 2. Confidence Monitoring
 
-Industrial rolling conditions change over time due to roll wear, emulsion temperature shifts, surface oxidation, and alloy grade transitions. FactoryEye monitors two complementary statistical drift metrics:
+FactoryEye compares a rolling mean of detection confidences to a configured threshold. Ambiguous detections contribute frames to the active learning queue. Use labeled inspections from representative coils to assess actual model recall and false rejects.
 
-### 2.1 Population Stability Index (PSI)
-Used to detect distribution drift in confidence scores:
-$$PSI = \sum_{i=1}^{k} (P_i - Q_i) \times \ln\left(\frac{P_i}{Q_i}\right)$$
-Where:
-- $P_i$: Empirical frequency of detections falling into confidence bin $i$ in current evaluation window.
-- $Q_i$: Baseline frequency in the original validation dataset.
-
-**Drift Interpretation Rules:**
-- $PSI < 0.10$: Stable distribution (No action needed).
-- $0.10 \le PSI < 0.25$: Moderate drift (Warning logged; flag for active learning review).
-- $PSI \ge 0.25$: Significant distribution shift (Triggers automated retraining workflow).
-
-### 2.2 Kolmogorov-Smirnov (KS) Test
-Used for continuous spatial distributions (longitudinal and transverse coordinate centroids):
-$$D = \sup_x |F_{\text{curr}}(x) - F_{\text{base}}(x)|$$
-Where $F(x)$ represents the empirical cumulative distribution function (eCDF). A $p\text{-value} < 0.05$ flags non-random spatial clustering (e.g. roll mechanical gouge).
-
-**Querying Drift Telemetry via REST:**
 ```bash
 curl http://localhost:8000/drift/stats
 ```
 
----
+## 3. Review Training Samples
 
-## 3. Active Learning & Zero-Shot Anomaly Isolation
+Review queued images and submit a verified FactoryEye class and a bounding box in image pixels `[x1, y1, x2, y2]`. The API writes normalized YOLO box annotations into the curated training set. Class-only approvals are saved as drafts. Finish drafts in an annotation tool by replacing the comment in the matching `labels/*.txt` file with YOLO detection rows. The anomaly quarantine retains experimental labels until they fit the configured class taxonomy.
 
-FactoryEye captures edge cases without disrupting the primary high-speed rejection path.
-
-### 3.1 Novel Flaw Quarantine Flow
-1. Detections with confidence below the nominal threshold ($\text{conf} < 0.35$) or flagged by the 2D FFT Spectral Residual Engine are stored in `data/novel_flaw_candidates/`.
-2. Image crops, bounding coordinates, spectral entropy, and thermal gradients are bundled with each candidate.
-3. Quality metallurgists review candidates through the FactoryEye Web UI:
-   - **Promote**: Adds image and ground truth annotations into `data/retrain_dataset/images/` and `labels/`.
-   - **Discard**: Purges false triggers (e.g. ambient condensation drips).
-
-### 3.2 Active Learning API Interaction
 ```bash
-# 1. Fetch pending candidate review queue
-curl http://localhost:8000/active-learning/queue?limit=20
+curl 'http://localhost:8000/active-learning/queue?limit=20'
 
-# 2. Inspect candidate ROI crop
-curl -O http://localhost:8000/active-learning/sample/novel_flaw_20261129_001.jpg
-
-# 3. Promote reviewed candidate into retraining dataset
 curl -X POST http://localhost:8000/active-learning/review \
-  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ${FACTORYEYE_ADMIN_TOKEN}" \
+  -H 'Content-Type: application/json' \
   -d '{
-    "filename": "novel_flaw_20261129_001.jpg",
-    "action": "promote",
-    "verified_label": "chill_cracks",
-    "bbox": [140, 220, 260, 340]
+    "filename": "sample_1788814279327_conf_48.jpg",
+    "action": "approve",
+    "verified_class": "scratches",
+    "verified_bbox": [60, 80, 100, 140]
   }'
 ```
 
----
+## 4. Retraining and Release Evaluation
 
-## 4. Automated Retraining Pipeline & MLflow Tracking
+### Dataset
 
-When retraining is triggered (manually via API or automatically by drift/sample thresholds):
+Set `FACTORYEYE_RETRAIN_DATA` to a local YOLO dataset YAML. The default is `data/processed/data.yaml`. Use the six class IDs from `training/config.yaml`; split related frames by coil before generating the dataset. Keep a coil entirely in one split, including duplicate camera views and crops from that coil. Reserve test coils for comparisons after training and threshold selection.
 
-### 4.1 Retraining Execution Flow (`api/retrain.py`)
-1. **Dataset Snapshotting**: Retraining samples are aggregated with baseline training data to prevent catastrophic forgetting.
-2. **Fine-Tuning**: Executes transfer learning on YOLOv8 object detection backbone using pre-configured hyperparameters:
-   - Epochs: 25–50
-   - Batch size: 16
-   - Image size: $640 \times 640$
-   - Optimizer: AdamW / SGD with cosine learning rate scheduling
-3. **MLflow Run Logging**: Logs loss curves, validation precision, recall, mAP@50, mAP@50-95, and weight checkpoints under experiment `defect-detection`.
+For a YAML file next to `images/` and `labels/`, use:
 
-### 4.2 Automated Quality SLA Gating
-Before any newly trained weights can be deployed to production, the candidate model must pass three automated safety gates:
-1. **mAP Regression Gate**: Candidate model mAP@50 must not regress by more than $2.0\%$ compared to current production champion:
-   $$\text{mAP}_{\text{challenger}} \ge \text{mAP}_{\text{champion}} - 0.02$$
-2. **Latency SLA Gate**: P95 batch-1 inference latency on the target edge execution provider must be strictly under the real-time threshold:
-   $$\text{Latency}_{\text{P95}} \le 35.0\text{ ms}$$
-3. **Severe Flaw Recall Gate**: Recall on critical safety classes (`crazing`, `cracks`, `chill_cracks`) must be $\ge 95.0\%$.
+```yaml
+path: .
+train: images/train
+val: images/val
+test: images/test
+names: [crazing, inclusion, patches, pitted_surface, rolled-in_scale, scratches]
+```
 
-### 4.3 Triggering a Retraining Job
+The split paths are relative to `path`, and a relative `path` resolves from the YAML directory. Each split can name an image directory or a text manifest of image paths. Put annotations under the matching `labels/` tree. Provide at least one labeled example for every class in the held-out test split. Give reviewed clean frames an empty label file so the gate can measure the clean-frame detection rate. The gate checks for byte-identical overlap between test and the training or validation splits. Coil IDs and capture provenance are needed to catch related frames with different encodings.
+
+### Training
+
+A real job adds reviewed detection samples to the training split, fine-tunes a local checkpoint, and saves a separate candidate under `training/runs/retrain/<job_id>/fit/weights/best.pt`. Use `FACTORYEYE_RETRAIN_BASE_MODEL` to configure an alternate trusted local PyTorch checkpoint, such as when the active champion serves ONNX. Set `FACTORYEYE_RETRAIN_DEVICE` to override the training device. Evaluation uses the serving device. The job writes checkpoint digests, metrics, and the gate decision to `gate-report.json` beside the training run. The standalone training CLI integrates with MLflow.
+
 ```bash
 curl -X POST http://localhost:8000/retrain/trigger \
-  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ${FACTORYEYE_ADMIN_TOKEN}" \
+  -H 'Content-Type: application/json' \
   -d '{
     "epochs": 30,
     "batch_size": 16,
-    "learning_rate": 0.001,
-    "force_retrain": false
+    "sla_max_latency_ms": 30,
+    "auto_mount_canary": true,
+    "canary_split_percent": 10,
+    "dry_run": false
   }'
 ```
 
----
+Poll `GET /retrain/status/{job_id}` for progress and measured results. Set `dry_run` to `true` to check submission and polling without a training run. This returns empty measurement and candidate fields.
 
-## 5. A/B Canary Model Governance
+### Release Gate
 
-FactoryEye provides live factory traffic routing to validate candidate models under real-world optical noise, scale variation, and lighting conditions before full cutover.
+The gate runs the champion and candidate on the same held-out images. Its default criteria are:
 
-### 5.1 Architecture & Traffic Routing (`api/canary.py`)
-- **Champion Model**: Current production model handling $100 - X\%$ of live inference requests.
-- **Challenger Model**: Candidate model receiving $X\%$ of live inspection frames (typically $10\% \to 25\% \to 50\%$).
-- **Fail-Safe Actuation Guarantee**: Actuator drop gates and paint sprayers always defer to the Champion model during canary evaluation unless explicitly configured.
+- Candidate mAP50 of at least 0.70.
+- A drop of at most two percentage points in mAP50–95 and in recall for each class. Recall uses the configured inference confidence and IoU 0.50.
+- An increase of at most two percentage points in the detection rate on labeled clean frames, when available.
+- Candidate batch-one P95 latency at or below the configured budget on the evaluation device.
+
+Use the CLI for a reproducible comparison between two explicit checkpoints.
 
 ```bash
-# Configure 20% traffic split to Challenger
-curl -X POST http://localhost:8000/canary/config \
-  -H "Content-Type: application/json" \
-  -d '{
-    "enabled": true,
-    "challenger_traffic_percent": 20.0,
-    "challenger_model_path": "training/runs/train/candidate_v2/weights/best.pt"
-  }'
-
-# Query side-by-side performance telemetry
-curl http://localhost:8000/canary/metrics
+python scripts/model_gate.py \
+  --champion training/runs/train/weights/best.pt \
+  --challenger /path/to/candidate.pt \
+  --data data/processed/data.yaml \
+  --device cpu --confidence 0.50 --max-latency 30
 ```
 
-### 5.2 Zero-Downtime Cutover & Automated Rollback
-- **Promote Challenger**: Swaps Challenger weights to Champion without dropping a single camera frame:
-  ```bash
-  curl -X POST http://localhost:8000/canary/promote
-  ```
-- **Emergency Rollback**: If Challenger latency exceeds SLA or error rate exceeds $0.5\%$, the circuit breaker automatically sets traffic split to $0.0\%$:
-  ```bash
-  curl -X POST http://localhost:8000/canary/rollback
-  ```
+A rejected comparison or missing input returns a nonzero exit status. For GitHub Actions, configure a self-hosted runner labeled `factoryeye-validation` with the project dependencies and the two checkpoints and dataset available locally. In the repository’s `model-validation` environment set `FACTORYEYE_GATE_CHAMPION`, `FACTORYEYE_GATE_CANDIDATE`, and `FACTORYEYE_GATE_DATA`. Set `FACTORYEYE_GATE_DEVICE`, `FACTORYEYE_GATE_CONFIDENCE`, and `FACTORYEYE_GATE_MAX_LATENCY` to match your service. Dispatch **FactoryEye CI & Model Governance** from `main` with `run_model_gate` selected.
 
----
+## 5. Canary Model Governance
+
+An evaluated candidate can enter canary traffic when the retraining job requests `auto_mount_canary`. Inspect `GET /canary/metrics` and review detections against ground truth before increasing traffic or promoting. Candidate deployment and promotion use the administrator token.
+
+```bash
+curl -X POST http://localhost:8000/canary/config \
+  -H "Authorization: Bearer ${FACTORYEYE_ADMIN_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  -d '{"enabled": true, "canary_percentage": 20}'
+
+curl -X POST http://localhost:8000/canary/promote \
+  -H "Authorization: Bearer ${FACTORYEYE_ADMIN_TOKEN}"
+
+curl -X POST http://localhost:8000/canary/rollback \
+  -H "Authorization: Bearer ${FACTORYEYE_ADMIN_TOKEN}"
+```
 
 ## 6. Model Explainability Engine (Eigen-CAM / Grad-CAM)
 

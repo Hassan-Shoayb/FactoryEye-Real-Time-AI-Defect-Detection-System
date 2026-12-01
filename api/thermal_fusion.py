@@ -14,7 +14,7 @@ from api.schemas import (
     ThermalProfileResponse, ThermalInspectResponse,
     ThermalStatusResponse, Detection
 )
-from api.inference import engine
+from api.inference import YOLOInferenceEngine, engine
 from api.severity import DEFECT_HAZARD_WEIGHTS
 
 logger = logging.getLogger("factoryeye.thermal")
@@ -316,7 +316,8 @@ class ThermalMultimodalFusionEngine:
         img_bgr: np.ndarray,
         thermal_matrix: Optional[np.ndarray] = None,
         conf_threshold: float = 0.35,
-        render_annotated: bool = True
+        render_annotated: bool = True,
+        inference_engine: YOLOInferenceEngine = engine,
     ) -> ThermalInspectResponse:
         """
         Executes end-to-end synchronized multimodal optical + thermal inspection.
@@ -325,7 +326,7 @@ class ThermalMultimodalFusionEngine:
         h, w = img_bgr.shape[:2]
 
         # 1. Run Optical Object Detection
-        _, detections, _ = engine.run_inference(img_bgr, conf_threshold=conf_threshold, annotate=False)
+        _, detections, _ = inference_engine.run_inference(img_bgr, conf_threshold=conf_threshold, annotate=False)
 
         # 2. Acquire or Synthesize Radiometric Thermal Matrix
         if thermal_matrix is None:

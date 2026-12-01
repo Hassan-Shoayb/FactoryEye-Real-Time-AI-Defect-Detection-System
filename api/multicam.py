@@ -14,7 +14,7 @@ from api.schemas import (
     FusedDefect, MultiCamInspectResponse, MultiCamStatusResponse,
     Detection
 )
-from api.inference import engine
+from api.inference import YOLOInferenceEngine, engine
 from api.severity import DEFECT_HAZARD_WEIGHTS
 
 logger = logging.getLogger("factoryeye.multicam")
@@ -272,7 +272,8 @@ class MultiCameraFusionEngine:
         img_bottom_left: Optional[np.ndarray] = None,
         img_bottom_right: Optional[np.ndarray] = None,
         conf_threshold: float = 0.35,
-        render_annotated: bool = True
+        render_annotated: bool = True,
+        inference_engine: YOLOInferenceEngine = engine,
     ) -> MultiCamInspectResponse:
         """
         Executes end-to-end synchronized multi-camera acquisition, detection,
@@ -284,8 +285,8 @@ class MultiCameraFusionEngine:
         wr = img_right.shape[1]
 
         # 1. Parallel / Sequential Local Defect Detection
-        _, left_preds, _ = engine.run_inference(img_left, conf_threshold=conf_threshold, annotate=False)
-        _, right_preds, _ = engine.run_inference(img_right, conf_threshold=conf_threshold, annotate=False)
+        _, left_preds, _ = inference_engine.run_inference(img_left, conf_threshold=conf_threshold, annotate=False)
+        _, right_preds, _ = inference_engine.run_inference(img_right, conf_threshold=conf_threshold, annotate=False)
 
         # 2. Cross-Camera Seam Boundary Defect Fusion
         fused_defects, boundary_merges = self._fuse_boundary_detections(
@@ -299,8 +300,8 @@ class MultiCameraFusionEngine:
         # 4. Optional Bottom Surface Analysis for Bilateral Disparity
         bottom_count = 0
         if img_bottom_left is not None and img_bottom_right is not None:
-            _, b_left_preds, _ = engine.run_inference(img_bottom_left, conf_threshold=conf_threshold, annotate=False)
-            _, b_right_preds, _ = engine.run_inference(img_bottom_right, conf_threshold=conf_threshold, annotate=False)
+            _, b_left_preds, _ = inference_engine.run_inference(img_bottom_left, conf_threshold=conf_threshold, annotate=False)
+            _, b_right_preds, _ = inference_engine.run_inference(img_bottom_right, conf_threshold=conf_threshold, annotate=False)
             b_fused, _ = self._fuse_boundary_detections(
                 b_left_preds, b_right_preds, img_bottom_left.shape[1], img_bottom_right.shape[1], ov
             )

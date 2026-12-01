@@ -21,6 +21,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Model Configuration
 DEFAULT_MODEL_PATH = str(BASE_DIR / "training" / "runs" / "train" / "weights" / "best.pt")
 MODEL_PATH: str = os.getenv("MODEL_PATH", DEFAULT_MODEL_PATH)
+MODEL_SHA256: Optional[str] = os.getenv("MODEL_SHA256") or None
 CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.50"))
 DEVICE: str = os.getenv("DEVICE", "cpu")
 

@@ -25,13 +25,19 @@ run:
 	uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
 
 test:
-	python3 tests/test_api.py
+	python3 -m pytest -q
 
 benchmark:
 	python3 scripts/benchmark_export.py
 
+CHAMPION ?= training/runs/train/weights/best.pt
+CANDIDATE ?=
+GATE_DATA ?= data/processed/data.yaml
+GATE_MAX_LATENCY ?= 30.0
+
 gate:
-	python3 scripts/model_gate.py --champion training/runs/train/weights/best.pt --challenger yolov8n.pt --max-latency 30.0
+	@test -n "$(CANDIDATE)" || { echo "Set CANDIDATE to the candidate checkpoint."; exit 1; }
+	python3 scripts/model_gate.py --champion "$(CHAMPION)" --challenger "$(CANDIDATE)" --data "$(GATE_DATA)" --max-latency "$(GATE_MAX_LATENCY)"
 
 batch:
 	python3 scripts/batch_predict.py --input-dir data/samples --output-dir data/batch_results

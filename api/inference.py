@@ -1,13 +1,15 @@
 import cv2
 import time
 import base64
+import hashlib
 import logging
+import threading
 from pathlib import Path
-from typing import Tuple, List, Dict, Optional
+from typing import Tuple, List, Optional
 import numpy as np
 from ultralytics import YOLO
 
-from api.config import MODEL_PATH, CONFIDENCE_THRESHOLD, DEVICE
+from api.config import MODEL_PATH, CONFIDENCE_THRESHOLD, DEVICE, DEFECT_CLASSES, MODEL_SHA256
 from api.schemas import Detection
 
 logger = logging.getLogger("factoryeye.inference")
@@ -22,57 +24,56 @@ CLASS_COLORS = {
 }
 DEFAULT_COLOR = (0, 165, 255)
 
+class ModelUnavailableError(RuntimeError):
+    """An inspection could not produce a usable model result."""
+
 class YOLOInferenceEngine:
     """
     High-throughput YOLO Inference Engine supporting both native PyTorch (.pt)
     and hardware-optimized ONNX Runtime (.onnx) backends.
     """
-    def __init__(self, model_path: str = MODEL_PATH, device: str = DEVICE):
+    def __init__(self, model_path: str = MODEL_PATH, device: str = DEVICE,
+                 expected_sha256: Optional[str] = None):
         self.model_path = model_path
         self.device = device
         self.model: Optional[YOLO] = None
-        self.model_loaded: bool = False
-        self.backend_type: str = "PyTorch"
+        self.model_loaded = False
+        self.backend_type = "ONNX Runtime" if Path(model_path).suffix.lower() == ".onnx" else "PyTorch"
+        self.model_sha256: Optional[str] = None
+        self.expected_sha256 = expected_sha256
+        self._lock = threading.Lock()
         self.load_model()
 
-    def load_model(self):
-        target_path = Path(self.model_path)
-        
-        # Prioritize ONNX for fast CPU inference if available
-        onnx_candidate = target_path.with_suffix(".onnx")
-        if onnx_candidate.exists():
-            target_path = onnx_candidate
-            self.backend_type = "ONNX Runtime"
-
-        if not target_path.exists():
-            candidates = [
-                Path("training/runs/train/weights/best.onnx"),
-                Path("training/runs/train/weights/best.pt"),
-                Path("training/runs/train/weights/last.pt"),
-                Path("best.pt"),
-                Path("yolov8n.pt")
-            ]
-            for c in candidates:
-                if c.exists():
-                    target_path = c
-                    if target_path.suffix == ".onnx":
-                        self.backend_type = "ONNX Runtime"
-                    break
-
-        if not target_path.exists():
-            target_path = Path("yolov8n.pt")
-
-        try:
-            logger.info(f"Loading YOLO model from {target_path} (Backend: {self.backend_type})...")
-            self.model = YOLO(str(target_path))
-            self.model_path = str(target_path.resolve())
-            self.model_loaded = True
-            logger.info(f"✓ Model loaded successfully ({len(self.model.names)} classes).")
-        except Exception as e:
-            logger.error(f"❌ Failed to load YOLO model: {e}")
+    def load_model(self) -> None:
+        with self._lock:
+            self.model = None
             self.model_loaded = False
+            self.model_sha256 = None
+            try:
+                path = Path(self.model_path).resolve(strict=True)
+                if not path.is_file() or path.suffix.lower() not in {".pt", ".onnx"}:
+                    raise ValueError("Inspection requires a local .pt or .onnx checkpoint")
+                with path.open("rb") as checkpoint:
+                    digest = hashlib.file_digest(checkpoint, "sha256").hexdigest()
+                if self.expected_sha256 and digest != self.expected_sha256.lower():
+                    raise ValueError("Checkpoint SHA-256 does not match MODEL_SHA256")
+
+                model = YOLO(str(path), task="detect")
+                results = model.predict(np.zeros((640, 640, 3), dtype=np.uint8), device=self.device, verbose=False)
+                expected_names = dict(enumerate(DEFECT_CLASSES))
+                if model.names != expected_names or not results or results[0].boxes is None:
+                    raise ValueError("Checkpoint must detect the configured FactoryEye defect classes")
+                self.model_path = str(path)
+                self.model = model
+                self.model_sha256 = digest
+                self.model_loaded = True
+                logger.info("Loaded inspection checkpoint %s (sha256=%s)", path, digest)
+            except Exception as exc:
+                logger.error("Inspection checkpoint unavailable at %s: %s", self.model_path, exc)
 
     def decode_image_bytes(self, image_bytes: bytes) -> Optional[np.ndarray]:
+        if not image_bytes:
+            return None
         nparr = np.frombuffer(image_bytes, np.uint8)
         return cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
@@ -97,17 +98,19 @@ class YOLOInferenceEngine:
         conf_threshold: float = CONFIDENCE_THRESHOLD,
         annotate: bool = True
     ) -> Tuple[np.ndarray, List[Detection], float]:
-        if not self.model_loaded or self.model is None:
-            return frame, [], 0.0
-
-        t0 = time.perf_counter()
-        results = self.model.predict(
-            frame,
-            conf=conf_threshold,
-            device=self.device,
-            verbose=False
-        )[0]
-        inference_ms = round((time.perf_counter() - t0) * 1000, 2)
+        with self._lock:
+            if not self.model_loaded or self.model is None:
+                raise ModelUnavailableError("Inspection model is unavailable")
+            t0 = time.perf_counter()
+            try:
+                results = self.model.predict(frame, conf=conf_threshold, device=self.device, verbose=False)[0]
+                if results.boxes is None:
+                    raise ValueError("Detector returned no bounding-box result")
+                names = self.model.names
+            except Exception as exc:
+                logger.exception("Inspection inference failed for %s", self.model_path)
+                raise ModelUnavailableError("Inspection model failed to process the frame") from exc
+            inference_ms = round((time.perf_counter() - t0) * 1000, 2)
 
         detections: List[Detection] = []
         annotated_frame = frame.copy() if annotate else frame
@@ -116,7 +119,7 @@ class YOLOInferenceEngine:
             x1, y1, x2, y2 = map(int, box.xyxy[0])
             conf = float(box.conf[0])
             cls_id = int(box.cls[0])
-            label = self.model.names.get(cls_id, f"defect_{cls_id}")
+            label = names[cls_id]
 
             detections.append(Detection(
                 label=label,
@@ -135,4 +138,4 @@ class YOLOInferenceEngine:
 
         return annotated_frame, detections, inference_ms
 
-engine = YOLOInferenceEngine()
+engine = YOLOInferenceEngine(expected_sha256=MODEL_SHA256)

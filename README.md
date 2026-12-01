@@ -13,7 +13,7 @@
 
 ## What is FactoryEye?
 
-FactoryEye is a production-grade defect detection system built for the manufacturing industry. It takes images or video frames of steel surfaces, runs them through a fine-tuned YOLO26 model, and returns bounding boxes around detected defects — with confidence scores, alert notifications, and full experiment tracking.
+FactoryEye is a steel-surface inspection application. It processes images or video frames with a fine-tuned YOLO detection checkpoint and reports bounding boxes, confidence scores, and inspection history.
 
 **The project is not just about detecting defects.** It is about building the infrastructure that a real factory would need:
 
@@ -73,7 +73,7 @@ Comprehensive engineering guides are available in the [`docs/`](docs/) directory
   - [Zero-Shot Edge Anomaly Detection & Novel Flaws](#zero-shot-edge-anomaly-detection--novel-flaw-discovery)
   - [Multi-Camera Synchronized Array & Panoramic Seam Stitching](#multi-camera-synchronized-array--panoramic-seam-stitching)
   - [Industrial Thermal & Radiometric IR Multimodal Fusion](#industrial-thermal--radiometric-ir-multimodal-fusion)
-  - [High-Speed Strip Encoder Synchronizer & Actuator Dispatch](#high-speed-strip-encoder-synchronizer--deterministic-actuator-dispatch)
+  - [Strip Encoder and Actuator Simulation](#strip-encoder-and-actuator-simulation)
 - [MLflow Experiment Tracking](#mlflow-experiment-tracking)
 - [Docker Deployment](#docker-deployment)
 - [Running Tests](#running-tests)
@@ -308,8 +308,11 @@ Open `.env` and set your values:
 
 ```env
 MODEL_PATH=training/runs/train/weights/best.pt
+MODEL_SHA256=
 CONFIDENCE_THRESHOLD=0.50
 DEVICE=cpu
+FACTORYEYE_ADMIN_TOKEN=
+FACTORYEYE_LEDGER_SECRET=
 
 MLFLOW_TRACKING_URI=http://localhost:5000
 MLFLOW_EXPERIMENT_NAME=defect-detection
@@ -322,6 +325,10 @@ API_PORT=8000
 ```
 
 > `SLACK_WEBHOOK_URL` is optional. Leave blank to disable alerts.
+
+Point `MODEL_PATH` to a trusted local checkpoint with the six FactoryEye class IDs. Set `MODEL_SHA256` to the expected artifact hash to pin the deployment. Back up the generated ledger key next to the audit database, or configure a stable `FACTORYEYE_LEDGER_SECRET` across service instances.
+
+Set a deployment-specific `FACTORYEYE_ADMIN_TOKEN` to enable model, calibration, ledger, and actuator administration. Send it as a bearer token over HTTPS in deployments. The dashboard prompts for it when an administrator action is requested.
 
 ---
 
@@ -416,15 +423,14 @@ uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
 Verify it is running:
 
 ```bash
-curl http://localhost:8000/health
-# → {"status":"ok","model_loaded":true,"version":"1.0.0"}
+curl --fail http://localhost:8000/ready
 ```
 
 Swagger docs available at [http://localhost:8000/docs](http://localhost:8000/docs)
 
 ### Step 6 — Open the demo frontend
 
-Open `frontend/index.html` directly in your browser. Upload any steel surface image and click **Run detection**.
+Open [http://localhost:8000](http://localhost:8000) and upload a steel-surface image. To include the inspection in a batch report, enter the batch ID before uploading or starting the camera.
 
 ---
 
@@ -432,7 +438,7 @@ Open `frontend/index.html` directly in your browser. Upload any steel surface im
 
 ### `GET /health`
 
-Liveness check. Returns model load status.
+Process liveness. Use `GET /ready` for inspection readiness. It returns `503` when the configured checkpoint is missing, incompatible, or fails to initialize. Successful predictions and audit records include the checkpoint SHA-256.
 
 ```bash
 curl http://localhost:8000/health
@@ -449,8 +455,8 @@ curl http://localhost:8000/health
 Upload a single image. Returns detections and a base64-encoded annotated image.
 
 ```bash
-curl -X POST http://localhost:8000/predict \
-  -F "file=@data/samples/test_surface.jpg"
+curl -X POST 'http://localhost:8000/predict?batch_id=COIL-17&station_id=STATION_01' \
+  -F "file=@data/samples/sample_scratches.jpg"
 ```
 
 **Request:** `multipart/form-data` — field name `file`, accepts `image/jpeg` or `image/png`
@@ -526,12 +532,13 @@ curl http://localhost:8000/active-learning/queue?limit=50
 
 ### `POST /active-learning/review`
 
-Submits human verification decisions (`approve`, `relabel`, `discard`). Approved and relabeled samples are automatically promoted to `data/curated_training_set/images/` and tagged in `data/curated_training_set/labels/` for next-generation model fine-tuning.
+Submits human verification decisions (`approve`, `relabel`, `discard`). Reviewed samples become eligible for training when they have a supported class and verified bounding-box coordinates in source-image pixels.
 
 ```bash
 curl -X POST http://localhost:8000/active-learning/review \
+  -H "Authorization: Bearer $FACTORYEYE_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"filename": "sample_1788814279327_conf_48.jpg", "action": "approve", "verified_class": "scratches"}'
+  -d '{"filename": "sample_1788814279327_conf_48.jpg", "action": "approve", "verified_class": "scratches", "verified_bbox": [12, 28, 144, 51]}'
 ```
 
 **Response:**
@@ -556,10 +563,11 @@ Inspects or dynamically updates live A/B canary routing percentages and candidat
 # View active canary status
 curl http://localhost:8000/canary/config
 
-# Update split: route 25% traffic to candidate weights
+# Adjust the traffic split for a candidate that passed the retraining gate
 curl -X POST http://localhost:8000/canary/config \
+  -H "Authorization: Bearer $FACTORYEYE_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"enabled": true, "canary_percentage": 25.0, "canary_path": "training/runs/train/weights/best.pt"}'
+  -d '{"enabled": true, "canary_percentage": 25.0}'
 ```
 
 ---
@@ -575,6 +583,8 @@ curl http://localhost:8000/canary/metrics
 ---
 
 ### `POST /canary/rollback` & `POST /canary/promote`
+
+Both require the administrator bearer token. Promotion requires a candidate that passed the retraining gate.
 
 - **`POST /canary/rollback`**: Emergency kill-switch. Instantly redirects 100% of factory traffic to primary Champion.
 - **`POST /canary/promote`**: Zero-downtime model promotion. Sets candidate model as the new primary Champion and resets canary traffic to 0%.
@@ -611,6 +621,7 @@ Asynchronously launches background continuous retraining, preparing dataset YAML
 
 ```bash
 curl -X POST http://localhost:8000/retrain/trigger \
+  -H "Authorization: Bearer $FACTORYEYE_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "epochs": 20,
@@ -622,12 +633,12 @@ curl -X POST http://localhost:8000/retrain/trigger \
   }'
 ```
 
----
+The gate measures accuracy, per-class recall, and P95 latency against the active champion on the same held-out split. Keep complete coils within one split and include labeled clean frames to measure false detections. Dry runs return no candidate or metrics and leave routing alone. An in-process promotion takes effect immediately. To use that checkpoint at the next startup, update `MODEL_PATH` and `MODEL_SHA256` in the deployment configuration.
 
 ### `GET /retrain/status/{job_id}` & `GET /retrain/jobs`
 
 - **`GET /retrain/status/{job_id}`**: Real-time polling endpoint reporting job lifecycle phase (`PENDING`, `DATASET_PREP`, `TRAINING`, `GATE_EVALUATION`, `CANARY_MOUNT`, `COMPLETED`, `FAILED`), progress percentage, streaming logs, SLA verification status, and canary deployment state.
-- **`GET /retrain/jobs`**: Returns chronological audit history of all retraining runs executed on the cluster.
+- **`GET /retrain/jobs`** lists jobs for the current process. Measured gate reports are saved under `training/runs/retrain/`.
 
 ---
 
@@ -694,9 +705,9 @@ curl http://localhost:8000/rca/spatial-map?limit=100
 
 ### `GET /ledger/status` & `GET /ledger/verify`
 
-Provides cryptographic audit and tamper verification of the immutable ledger chain:
+Provides tamper-evident verification of stored batch inspection snapshots:
 - **`GET /ledger/status`**: Returns current blockchain height, genesis hash, latest block hash, and total sealed defect records.
-- **`GET /ledger/verify`**: Traverses the entire cryptographic hash-chain, recomputing block SHA-256 digests, validating previous block linkage, and verifying HMAC digital signatures to guarantee zero alterations.
+- **`GET /ledger/verify`** checks block linkage, signatures, and the stored inspection evidence against each sealed snapshot.
 
 ```bash
 curl http://localhost:8000/ledger/verify
@@ -717,13 +728,15 @@ curl http://localhost:8000/ledger/verify
 
 ### `POST /ledger/seal` & `GET /ledger/blocks`
 
-- **`POST /ledger/seal`**: Cryptographically seals an inspection batch and its defect records into an immutable block with a SHA-256 Merkle tree root and HMAC digital signature.
-- **`GET /ledger/blocks`**: Chronological block explorer returning all sealed blocks in the immutable chain.
+- **`POST /ledger/seal`** seals a stored batch, optionally filtered by station, and returns `404` when the selected scope has no inspections.
+- **`GET /ledger/blocks`** returns the persisted block history.
+- **`GET /audit/certificate`** reports the selected batch and whether the matching snapshot is sealed and verified. Historical inspections remain queryable. Their crop endpoint returns `404` when no image evidence was captured.
 
 ```bash
 curl -X POST http://localhost:8000/ledger/seal \
+  -H "Authorization: Bearer $FACTORYEYE_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"batch_id": "BATCH-2026-COIL-A", "notes": "Production cold-rolled coil certified."}'
+  -d '{"batch_id": "COIL-17", "station_id": "STATION_01"}'
 ```
 
 ---
@@ -850,27 +863,25 @@ curl -X POST "http://localhost:8000/thermal/calibrate" \
 
 ---
 
-### High-Speed Strip Encoder Synchronizer & Deterministic Actuator Dispatch
+### Strip Encoder and Actuator Simulation
 
 On high-speed strip processing lines ($600 - 1500\text{ m/min}$ or $10 - 25\text{ m/s}$), defects detected at Station 0 ($x = 0\text{m}$) must be mechanically or visually tagged at physical actuator stations downstream (e.g. edge paint sprayers at $4.5\text{m}$, ultrasonic validation probes at $9.2\text{m}$, pneumatic scrap diverters at $14.8\text{m}$, and flying shears at $21.5\text{m}$).
 
-Because line velocity continuously accelerates and decelerates, wall-clock timers cause spatial misfires ($10\text{ms}$ delay at $20\text{m/s} = 200\text{mm}$ error). FactoryEye synchronizes with rotary quadrature encoders ($1000\text{ pulses/m} = 1\text{mm/pulse}$) to track cumulative displacement and compensate for pneumatic valve solenoid lead latency:
+FactoryEye accepts encoder pulse counts or displacement and tracks flaws in software. It uses the configured station distance and valve latency to calculate the position where a trigger would be due.
 
 $$s_{\text{trigger}} = s_{\text{flaw}} + L_{\text{station}} - (v_{\text{line}} \cdot t_{\text{valve\_lead}})$$
 
-- **Quadrature Encoder Distance Tracking**: Real-time position tracking ($s(t)$) resilient to speed changes, crawl speeds, and mill stops.
-- **Dynamic FIFO Flaw Tracking Queue**: Ingests optical/thermal defect detections and tracks their physical position as they travel downstream.
-- **Pneumatic Valve Latency Lead Compensation**: Accounts for physical solenoid response delays ($8\text{ms} - 18\text{ms}$) to fire at sub-millimeter positional precision ($\pm 1.4\text{mm}$).
-- **Multi-Station Actuator Coordination**: Dispatches triggers to digital output channels (Paint Spray, UT Probe, Scrap Reject Diverter, Flying Shear) with automatic MQTT event emission.
+The repository implements software tracking and simulation. A device driver and hardware acknowledgements would be required for physical firing. Live tracking calculations report `NOT_DISPATCHED`, and isolated simulations report `SIMULATED`.
 
-**Actuator Endpoints:**
-- **`GET /actuators/status`**: Returns current strip position, line velocity, active tracked flaw count, firing accuracy ($\pm\text{mm}$), and timing jitter ($\text{ms}$).
-- **`GET /actuators/queue`**: Returns the real-time FIFO queue of flaws currently in transit between camera and actuators.
-- **`POST /actuators/register-flaw`**: Enqueues detected flaws with strip coordinates for deterministic tracking.
-- **`POST /actuators/encoder-tick`**: Advances line displacement via encoder pulse ticks or delta meters, evaluates lead compensation, and fires digital output events.
-- **`GET /actuators/stations`**: Lists physical actuator stations, downstream distances, and valve response parameters.
-- **`POST /actuators/stations/{id}`**: Dynamically calibrates station distance, lead latency, and channel assignment.
-- **`POST /actuators/simulate-transit`**: Runs an end-to-end multi-meter transit simulation across all downstream stations with injected defects.
+Set `FACTORYEYE_ADMIN_TOKEN` on the server to enable live control mutations. Send the same value as a bearer token for flaw registration, encoder ticks, and station updates.
+
+- `GET /actuators/status` reports the tracked position, speed, and calculated trigger count. Measured positional accuracy and timing jitter are `null` without hardware measurements.
+- `GET /actuators/queue` lists tracked flaws and their evaluated stations.
+- `POST /actuators/register-flaw` enqueues a flaw at the current strip position.
+- `POST /actuators/encoder-tick` advances the tracked position and returns due trigger calculations.
+- `GET /actuators/stations` lists station distances and valve response parameters.
+- `POST /actuators/stations/{id}` updates the live station configuration.
+- `POST /actuators/simulate-transit` uses a copy of the station configuration and a fresh queue and encoder position.
 
 ```bash
 # Check encoder tracking and actuator stations status
@@ -878,11 +889,13 @@ curl http://localhost:8000/actuators/status
 
 # Register a defect into the downstream actuator tracking queue
 curl -X POST "http://localhost:8000/actuators/register-flaw" \
+  -H "Authorization: Bearer ${FACTORYEYE_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"defect_class": "crack", "confidence": 0.92, "severity_grade": "CRITICAL", "transverse_mm": 540.0}'
 
-# Advance line encoder by 5 meters at 600 m/min and trigger downstream actuators
+# Advance the tracked strip by 5 meters and return calculated triggers
 curl -X POST "http://localhost:8000/actuators/encoder-tick" \
+  -H "Authorization: Bearer ${FACTORYEYE_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"delta_meters": 5.0, "current_speed_mpm": 600.0}'
 
@@ -931,7 +944,7 @@ Services:
 - **API** → [http://localhost:8000](http://localhost:8000)
 - **MLflow UI** → [http://localhost:5000](http://localhost:5000)
 
-The trained weights in `training/runs/` are mounted as a read-only volume — you do not need to rebuild the Docker image after retraining.
+Compose mounts `training/runs/` for checkpoints and retraining outputs. The API container health check uses `/ready`.
 
 To stop:
 
@@ -949,65 +962,16 @@ docker compose up --build --force-recreate
 
 ## Running Tests
 
-FactoryEye includes an end-to-end integration and API verification suite testing all 43 endpoints and subsystems:
-
 ```bash
 make test
-# Or: python3 tests/test_api.py
+# Or: python3 -m pytest -q
 ```
 
-Expected output:
+The API suite uses labeled fixtures and temporary audit databases. To measure checkpoint accuracy and latency on the intended edge device, run the release gate with a local candidate and a labeled held-out dataset.
 
+```bash
+make gate CANDIDATE=/path/to/candidate.pt GATE_DATA=/path/to/data.yaml
 ```
-Running FactoryEye API Tests...
-  ✓ test_health_endpoint passed
-  ✓ test_prometheus_metrics_endpoint passed
-  ✓ test_drift_stats_endpoint passed
-  ✓ test_audit_defects_and_summary_endpoints passed
-  ✓ test_audit_export_endpoint passed
-  ✓ test_audit_defect_trends_endpoint passed
-  ✓ test_audit_stations_endpoint passed
-  ✓ test_system_hardware_info_endpoint passed
-  ✓ test_defect_roi_crop_endpoint passed
-  ✓ test_quality_certificate_endpoint passed
-  ✓ test_explainability_heatmap_endpoint passed
-  ✓ test_predict_image_success passed
-  ✓ test_predict_rejects_non_image passed
-  ✓ test_predict_rejects_empty_file passed
-  ✓ test_active_learning_queue_endpoint passed
-  ✓ test_active_learning_review_endpoint passed
-  ✓ test_canary_config_endpoints passed
-  ✓ test_canary_routing_and_metrics passed
-  ✓ test_canary_rollback_and_promote passed
-  ✓ test_retrain_curated_summary passed
-  ✓ test_retrain_trigger_and_status passed
-  ✓ test_retrain_jobs_list passed
-  ✓ test_rca_diagnostics_endpoint passed
-  ✓ test_rca_spatial_map_endpoint passed
-  ✓ test_rca_work_orders_endpoints passed
-  ✓ test_ledger_status_and_blocks passed
-  ✓ test_ledger_seal_batch passed
-  ✓ test_ledger_tamper_verification passed
-  ✓ test_digital_twin_coil_geometry passed
-  ✓ test_digital_twin_defect_profile passed
-  ✓ test_digital_twin_shear_cut_optimization passed
-  ✓ test_anomaly_detect_endpoint passed
-  ✓ test_anomaly_stats_and_novel_pool passed
-  ✓ test_anomaly_classify_and_promote passed
-  ✓ test_multicam_inspect_endpoint passed
-  ✓ test_multicam_seam_defect_fusion passed
-  ✓ test_multicam_rig_config_and_status passed
-  ✓ test_thermal_inspect_endpoint passed
-  ✓ test_thermal_subsurface_correlation passed
-  ✓ test_thermal_calibrate_and_status passed
-  ✓ test_actuator_flaw_registration_and_queue passed
-  ✓ test_actuator_encoder_ticks_and_lead_compensation passed
-  ✓ test_actuator_stations_and_simulation_endpoint passed
-
-🎉 ALL 43 API TESTS PASSED SUCCESSFULLY!
-```
-
-Tests use FastAPI's `TestClient` — no server needs to be running.
 
 ---
 
@@ -1049,7 +1013,7 @@ docker run -p 8000:8000 --env-file .env yourdockerhubname/factoryeye:latest
 - [x] Zero-shot edge anomaly detection & out-of-distribution novel flaw discovery engine (`api/anomaly_detector.py`)
 - [x] Multi-camera synchronized array fusion & panoramic seam stitching engine (`api/multicam.py`)
 - [x] Industrial Thermal & Radiometric IR Multimodal Sensor Fusion Engine (`api/thermal_fusion.py`)
-- [x] High-Speed Strip Encoder Synchronizer & Deterministic Actuator Dispatch Engine (`api/actuator_sync.py`)
+- [x] Strip encoder tracking and isolated actuator simulation (`api/actuator_sync.py`)
 - [ ] S3 artifact backend for MLflow (replacing local filesystem)
 
 ---

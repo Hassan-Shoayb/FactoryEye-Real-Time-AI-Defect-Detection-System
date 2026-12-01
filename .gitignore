@@ -16,6 +16,7 @@ data/novel_flaw_candidates/
 data/synthetic_samples/
 data/batch_results/
 *.db
+*.db.ledger-key
 data/*.db
 
 

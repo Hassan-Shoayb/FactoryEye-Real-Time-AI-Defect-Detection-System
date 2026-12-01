@@ -1,0 +1,14 @@
+.git
+.env
+.venv
+**/__pycache__
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.db.ledger-key
+data/active_learning_queue
+data/curated_training_set
+data/novel_flaw_candidates
+data/processed
+data/raw
+training/runs/retrain

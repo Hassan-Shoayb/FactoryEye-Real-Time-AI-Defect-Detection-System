@@ -76,21 +76,23 @@ For 2-camera or 3-camera setups:
 ## 4. Stage 3: Cold & Hot Dry Runs
 
 ### 4.1 Downstream Actuator Lead-Time Calibration
-Pneumatic solenoids exhibit physical valve latency ($8\text{ms} \dots 18\text{ms}$). Run the transit simulation test to measure valve lead compensation:
+
+Use the transit simulation to inspect planned trigger events and estimated displacement error. Measure physical valve response and timing jitter separately during site acceptance testing with approved equipment.
 
 ```bash
 # Execute simulated transit test at 600 m/min (10 m/s)
-curl -X POST "http://localhost:8000/actuators/simulate-transit?simulated_speed_mpm=600.0&strip_advance_m=40.0"
+curl -X POST http://localhost:8000/actuators/simulate-transit \
+  -H "Content-Type: application/json" \
+  -d '{"nominal_speed_mpm": 600.0, "transit_distance_m": 40.0}'
 ```
 
-Verify response criteria:
-- **Displacement Error**: $|s_{\text{error}}| \le 2.0\text{mm}$ across all stations.
-- **Timing Jitter**: $\sigma_{\text{jitter}} \le 2.0\text{ms}$.
+The response labels every event `SIMULATED`. The live status reports `null` for measured positional accuracy and timing jitter until hardware measurements are available.
 
-If positional offset is detected:
+Use an administrator token when updating the software station configuration.
 ```bash
 # Tune valve lead compensation parameter
 curl -X POST http://localhost:8000/actuators/stations/MARKER_PAINT_01 \
+  -H "Authorization: Bearer ${FACTORYEYE_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"valve_response_time_ms": 13.5}'
 ```
