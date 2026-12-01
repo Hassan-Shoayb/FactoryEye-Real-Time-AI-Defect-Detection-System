@@ -18,6 +18,7 @@ class PredictResponse(BaseModel):
     annotated_image: Optional[str] = Field(None, description="Base64 data URL of the annotated image with bounding boxes")
     model_variant: str = Field(default="champion", description="Variant that performed inference: champion or canary")
     model_name: Optional[str] = Field(default=None, description="Descriptive identifier of the model instance")
+    model_sha256: Optional[str] = Field(default=None, description="SHA-256 of the checkpoint used for inspection")
 
 class VideoFrameResult(BaseModel):
     frame: int = Field(..., ge=0, description="Frame index processed")
@@ -33,11 +34,12 @@ class VideoPredictResponse(BaseModel):
     frame_results: List[VideoFrameResult] = Field(default_factory=list, description="Per-frame detection details")
 
 class HealthResponse(BaseModel):
-    status: str = Field(..., description="Service status ('ok')")
+    status: str = Field(..., description="Service or inspection readiness status")
     model_loaded: bool = Field(..., description="True if YOLO weights are loaded in memory")
     model_path: str = Field(..., description="Path to active model weights")
     version: str = Field(..., description="API Version")
     device: str = Field(..., description="Inference device (cpu, cuda, mps)")
+    model_sha256: Optional[str] = None
 
 class AuditDefectItem(BaseModel):
     id: int
@@ -45,10 +47,12 @@ class AuditDefectItem(BaseModel):
     timestamp_utc: float
     datetime_iso: str
     station_id: str
+    batch_id: Optional[str] = None
     defect_class: str
     confidence: float
     bbox: List[int]
     model_variant: Optional[str] = Field(default="champion", description="Model variant: champion or canary")
+    model_sha256: Optional[str] = None
 
 class AuditQueryResponse(BaseModel):
     total: int
@@ -80,6 +84,7 @@ class ActiveLearningReviewRequest(BaseModel):
     filename: str
     action: str = Field(..., description="'approve', 'relabel', or 'discard'")
     verified_class: Optional[str] = Field(None, description="Human-verified defect class")
+    verified_bbox: Optional[tuple[float, float, float, float]] = Field(None, description="Verified pixel box [x1, y1, x2, y2]")
 
 class CanaryConfig(BaseModel):
     enabled: bool = Field(..., description="Whether canary traffic splitting is active")
@@ -89,6 +94,7 @@ class CanaryConfig(BaseModel):
     canary_name: str = Field(..., description="Name / tag of the challenger candidate model")
     canary_path: Optional[str] = Field(None, description="Filesystem path of the canary weights")
     canary_loaded: bool = Field(..., description="Whether the canary candidate model is currently loaded in memory")
+    canary_gate_passed: bool = False
     routing_strategy: str = Field(default="weighted_random", description="Routing mode: weighted_random or header_override")
 
 class CanaryConfigUpdate(BaseModel):
@@ -133,11 +139,11 @@ class CuratedDatasetSummary(BaseModel):
 class RetrainTriggerRequest(BaseModel):
     epochs: int = Field(default=30, ge=1, le=200, description="Number of fine-tuning epochs")
     batch_size: int = Field(default=16, ge=1, le=128, description="Training batch size")
-    base_model: str = Field(default="yolov8n.pt", description="Base checkpoint backbone")
+    base_model: Optional[str] = Field(default=None, description="Server-approved base checkpoint (defaults to the configured base or champion)")
     auto_mount_canary: bool = Field(default=True, description="Automatically load candidate weights into Canary router if SLA gate passes")
     canary_split_percent: float = Field(default=20.0, ge=0.0, le=100.0, description="Initial traffic split to canary (0-100%)")
-    sla_max_latency_ms: float = Field(default=30.0, description="P95 latency SLA budget threshold")
-    dry_run: bool = Field(default=False, description="Run in fast mock mode for automated testing")
+    sla_max_latency_ms: float = Field(default=30.0, gt=0.0, allow_inf_nan=False, description="P95 latency SLA budget threshold")
+    dry_run: bool = Field(default=False, description="Inspect inputs without training, evaluation, or deployment")
 
 class RetrainJobStatus(BaseModel):
     job_id: str
@@ -150,6 +156,16 @@ class RetrainJobStatus(BaseModel):
     current_epoch: int = 0
     curated_samples_used: int = 0
     map50: Optional[float] = None
+    dry_run: bool = False
+    candidate_p95_ms: Optional[float] = None
+    candidate_map50_95: Optional[float] = None
+    champion_map50_95: Optional[float] = None
+    candidate_recall: Optional[float] = None
+    champion_recall: Optional[float] = None
+    candidate_per_class_recall: Optional[Dict[str, float]] = None
+    champion_per_class_recall: Optional[Dict[str, float]] = None
+    candidate_clean_frame_detection_rate: Optional[float] = None
+    champion_clean_frame_detection_rate: Optional[float] = None
     gate_passed: Optional[bool] = None
     candidate_weights_path: Optional[str] = None
     canary_mounted: bool = False
@@ -239,10 +255,13 @@ class LedgerBlock(BaseModel):
     block_height: int = Field(..., ge=0, description="Sequential monotonic block index")
     block_hash: str = Field(..., description="SHA-256 hash of this block header and payload")
     previous_hash: str = Field(..., description="SHA-256 hash of the preceding block (genesis uses zeros)")
-    merkle_root: str = Field(..., description="SHA-256 Merkle tree root of defect records sealed in this block")
+    merkle_root: str = Field(..., description="SHA-256 Merkle tree root of inspection and defect evidence sealed in this block")
     timestamp_utc: float = Field(..., description="Block creation timestamp")
     datetime_iso: str = Field(..., description="ISO 8601 UTC timestamp")
     batch_id: str = Field(..., description="Production coil or inspection batch identifier")
+    station_id: Optional[str] = None
+    inspection_count: int = Field(0, ge=0)
+    through_inspection_id: int = Field(0, ge=0)
     record_count: int = Field(default=0, ge=0, description="Number of defect records sealed in this block")
     signature: str = Field(..., description="HMAC-SHA256 digital provenance signature")
     sealed_by: str = Field(default="FactoryEye-Immutability-Engine", description="Authority or operator that sealed block")
@@ -569,7 +588,8 @@ class TrackedFlawItem(BaseModel):
     detection_timestamp_utc: float
     target_stations: List[str] = Field(default_factory=list, description="Station IDs designated to actuate for this flaw")
     actuated_stations: List[str] = Field(default_factory=list, description="Station IDs that have successfully fired")
-    status: str = Field(default="IN_TRANSIT", description="IN_TRANSIT, ACTUATED, or EXPIRED")
+    evaluated_stations: List[str] = Field(default_factory=list, description="Stations whose trigger time was evaluated")
+    status: str = Field(default="IN_TRANSIT", description="IN_TRANSIT, EVALUATED, or EXPIRED")
 
 class ActuatorTriggerEvent(BaseModel):
     event_id: str
@@ -580,19 +600,19 @@ class ActuatorTriggerEvent(BaseModel):
     severity_grade: str
     current_strip_meter: float
     target_strip_meter: float
-    displacement_error_mm: float = Field(..., description="Actual firing position minus target position in mm")
+    displacement_error_mm: float = Field(..., description="Estimated displacement error in mm")
     line_speed_mpm: float = Field(..., description="Line speed in meters per minute at trigger instant")
     line_speed_mps: float = Field(..., description="Line speed in meters per second at trigger instant")
     trigger_timestamp_utc: float
     valve_lead_compensated_ms: float
     pulse_duration_ms: float
     digital_output_channel: int
-    execution_status: str = Field(default="TRIGGERED_SUCCESS")
+    execution_status: str = Field(default="NOT_DISPATCHED", description="NOT_DISPATCHED or SIMULATED")
 
 class EncoderTickRequest(BaseModel):
     delta_pulses: Optional[int] = Field(None, ge=0, description="Count of quadrature encoder pulses since last tick")
-    delta_meters: Optional[float] = Field(None, ge=0.0, description="Direct displacement advance in meters")
-    current_speed_mpm: Optional[float] = Field(None, ge=0.0, description="Current line speed in meters per minute")
+    delta_meters: Optional[float] = Field(None, ge=0.0, allow_inf_nan=False, description="Direct displacement advance in meters")
+    current_speed_mpm: Optional[float] = Field(None, ge=0.0, allow_inf_nan=False, description="Current line speed in meters per minute")
 
 class RegisterFlawRequest(BaseModel):
     defect_class: str
@@ -609,9 +629,10 @@ class ActuatorSyncStatusResponse(BaseModel):
     active_in_transit_flaws_count: int
     total_flaws_tracked: int
     total_triggers_fired: int
+    total_triggers_calculated: int = 0
     total_missed_triggers: int
-    mean_positional_accuracy_mm: float
-    timing_jitter_ms: float
+    mean_positional_accuracy_mm: Optional[float] = None
+    timing_jitter_ms: Optional[float] = None
     stations_count: int
     stations: List[ActuatorStationConfig]
 

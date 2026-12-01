@@ -44,18 +44,14 @@ Navigate to:
 
 ## 2. Running Test Suites
 
-FactoryEye maintains a comprehensive test suite covering all 43 REST endpoints, edge subsystems, and mock hardware interfaces.
+The suite covers API contracts, inspection outages, audit persistence, model gating, and simulated edge subsystems.
 
 ```bash
-# Run full automated test suite with verbose logging
-python3 -u tests/test_api.py
-
-# Alternatively, run via pytest
-pytest tests/ -v
+python3 -m pytest tests/ -v
 ```
 
 ### 2.1 Test Coverage Focus Areas
-- `test_health_endpoint`: Health and readiness checks.
+- `test_readiness_and_inspection_fail_closed` verifies readiness and inspection failure handling.
 - `test_system_hardware_info_endpoint`: Edge hardware profiling.
 - `test_predict_image_success` / `test_predict_rejects_*`: Input validation & inference.
 - `test_explainability_heatmap_endpoint`: Grad-CAM / Eigen-CAM generation.

@@ -195,12 +195,12 @@
         <div class="logo">
             <span>👁️</span> FactoryEye AI Platform
         </div>
-        <div class="status-badge" id="systemStatus">
-            <div class="status-dot"></div> Model Online (Ready)
-        </div>
+        <div class="status-badge" id="systemStatus" role="status">Checking model readiness…</div>
     </header>
 
     <main>
+        <label for="inspectionBatchId" style="color: var(--text-muted); font-size: 13px;">Inspection batch ID</label>
+        <input id="inspectionBatchId" maxlength="128" placeholder="Optional, required for batch reports" style="margin: 0 0 12px 8px; padding: 6px;">
         <div class="tabs">
             <button class="tab-btn active" id="tabImageBtn" onclick="switchTab('image')">📷 Image Inspection</button>
             <button class="tab-btn" id="tabVideoBtn" onclick="switchTab('video')">📹 Live Video Stream</button>
@@ -242,7 +242,7 @@
                 </div>
 
                 <div class="action-box" id="actionBox">
-                    <span class="action-tag" id="actionTag" style="background: rgba(34, 197, 94, 0.2); color: var(--success);">PASS</span>
+                    <span class="action-tag" id="actionTag">PENDING</span>
                     <span id="actionText" style="color: var(--text-muted);">Awaiting image inspection...</span>
                 </div>
 
@@ -387,10 +387,10 @@
                     </div>
                     <div>
                         <label style="font-size: 11px; color: var(--text-muted); display: block; margin-bottom: 4px;">Challenger Candidate Weights Path</label>
-                        <input type="text" id="canaryPathInput" placeholder="e.g. yolov8n.pt or candidate.pt" value="yolov8n.pt" style="width: 100%; background: var(--bg-dark); color: var(--text-main); border: 1px solid var(--border); padding: 6px 10px; border-radius: 6px; font-size: 12px; font-family: monospace;">
+                        <input type="text" id="canaryPathInput" placeholder="Optional local checkpoint path" style="width: 100%; background: var(--bg-dark); color: var(--text-main); border: 1px solid var(--border); padding: 6px 10px; border-radius: 6px; font-size: 12px; font-family: monospace;">
                     </div>
                     <div style="display: flex; gap: 8px;">
-                        <button onclick="saveCanaryConfig(true)" class="btn" style="padding: 8px 14px; font-size: 12px; background: #7c3aed; flex: 1; justify-content: center;">Save Split</button>
+                        <button onclick="saveCanaryConfig()" class="btn" style="padding: 8px 14px; font-size: 12px; background: #7c3aed; flex: 1; justify-content: center;">Save Canary Settings</button>
                         <button onclick="promoteCanary()" class="btn" style="padding: 8px 14px; font-size: 12px; background: #059669; flex: 1; justify-content: center;">🏆 Promote Challenger</button>
                     </div>
                 </div>
@@ -682,7 +682,7 @@
                     </div>
                     <div style="display: flex; flex-direction: column; justify-content: center; gap: 6px;">
                         <div style="display: flex; gap: 6px;">
-                            <input type="text" id="sealBatchInput" value="BATCH-2026-COIL-A" placeholder="Batch ID (e.g. BATCH-01)" style="background: var(--bg-dark); color: var(--text-main); border: 1px solid var(--border); padding: 6px 8px; border-radius: 4px; font-size: 11px; flex: 1; font-family: monospace;">
+                            <input type="text" id="sealBatchInput" maxlength="128" placeholder="Batch ID (defaults to inspection batch)" style="background: var(--bg-dark); color: var(--text-main); border: 1px solid var(--border); padding: 6px 8px; border-radius: 4px; font-size: 11px; flex: 1; font-family: monospace;">
                             <button onclick="sealBatchToLedger()" class="btn" style="padding: 6px 12px; font-size: 11px; background: #059669; white-space: nowrap;">🔒 Seal Batch</button>
                         </div>
                         <div style="font-size: 10px; color: var(--text-muted);">Generates tamper-evident SHA-256 Merkle root & HMAC digital seal.</div>
@@ -984,8 +984,8 @@
                         <div class="card-title" style="margin-bottom: 0;">High-Speed Strip Encoder Synchronizer &amp; Deterministic Actuator Dispatch</div>
                     </div>
                     <div style="display: flex; gap: 8px; align-items: center;">
-                        <span id="actuatorSyncBadge" style="font-size: 11px; padding: 4px 10px; border-radius: 9999px; background: rgba(14, 165, 233, 0.2); color: #38bdf8; font-weight: 700;">ENCODER SYNCED &bull; 1000 PULSES/M</span>
-                        <span id="actuatorSpeedBadge" style="font-size: 11px; padding: 4px 10px; border-radius: 9999px; background: rgba(34, 197, 94, 0.2); color: var(--success); font-weight: 700;">LINE SPEED: 600.0 m/min (10.0 m/s)</span>
+                        <span id="actuatorSyncBadge" style="font-size: 11px; padding: 4px 10px; border-radius: 9999px; background: rgba(14, 165, 233, 0.2); color: #38bdf8; font-weight: 700;">ENCODER CONFIGURATION</span>
+                        <span id="actuatorSpeedBadge" style="font-size: 11px; padding: 4px 10px; border-radius: 9999px; background: rgba(34, 197, 94, 0.2); color: var(--success); font-weight: 700;">LINE SPEED —</span>
                     </div>
                 </div>
 
@@ -1002,14 +1002,12 @@
                         <div style="font-size: 10px; color: var(--text-muted);">Active FIFO Conveyor Queue</div>
                     </div>
                     <div>
-                        <div style="font-size: 11px; color: var(--text-muted);">Actuators Triggered</div>
-                        <div style="font-size: 18px; font-weight: 700; color: #34d399;" id="actuatorTotalFired">0 Fired</div>
-                        <div style="font-size: 10px; color: var(--text-muted);">0 Missed (&lt;0.01%)</div>
+                        <div style="font-size: 11px; color: var(--text-muted);">Trigger Calculations</div>
+                        <div style="font-size: 18px; font-weight: 700; color: #34d399;" id="actuatorTotalFired">0 calculated</div>
                     </div>
                     <div>
                         <div style="font-size: 11px; color: var(--text-muted);">Positional Accuracy</div>
-                        <div style="font-size: 18px; font-weight: 700; color: #c084fc;" id="actuatorMeanAccuracy">&plusmn;1.4 mm</div>
-                        <div style="font-size: 10px; color: var(--text-muted);">Valve Lead: 8 - 18ms Comp</div>
+                        <div style="font-size: 18px; font-weight: 700; color: #c084fc;" id="actuatorMeanAccuracy">—</div>
                     </div>
                 </div>
 
@@ -1092,7 +1090,7 @@
                             <option value="CAMERA_01">CAMERA_01 (Live Stream)</option>
                             <option value="VIDEO_LINE_01">VIDEO_LINE_01 (Video Batch)</option>
                         </select>
-                        <a href="/audit/certificate?batch_id=BATCH-2026-COIL-A" target="_blank" class="btn" style="padding: 6px 12px; font-size: 12px; background: #059669;">📄 Quality Certificate</a>
+                        <button onclick="openQualityReport()" class="btn" style="padding: 6px 12px; font-size: 12px; background: #059669;">Quality Report</button>
                         <a href="/audit/export" class="btn" style="padding: 6px 12px; font-size: 12px;" download>📥 Export CSV</a>
                         <button class="btn btn-secondary" onclick="loadAuditLogs()" style="padding: 6px 12px; font-size: 12px;">🔄 Refresh Logs</button>
                     </div>
@@ -1122,6 +1120,47 @@
         let lastRawFile = null;
         let lastBoxImg = null;
         let lastHeatmapImg = null;
+        let inspectionRequest = 0;
+
+        function inspectionBatch() {
+            return document.getElementById('inspectionBatchId').value.trim();
+        }
+
+        function escapeHtml(value) {
+            const characters = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+            return String(value ?? '').replace(/[&<>"']/g, character => characters[character]);
+        }
+
+        function adminFetch(url, options) {
+            const token = prompt('Administrator bearer token');
+            if (!token?.trim()) throw new Error('Administrator token required');
+            const headers = new Headers(options.headers);
+            headers.set('Authorization', `Bearer ${token.trim()}`);
+            return fetch(url, { ...options, headers });
+        }
+
+        function setReadiness(ready) {
+            const badge = document.getElementById('systemStatus');
+            badge.textContent = ready ? 'Inspection model ready' : 'Inspection model unavailable';
+            badge.style.color = ready ? 'var(--success)' : 'var(--danger)';
+        }
+
+        fetch('/ready').then(response => setReadiness(response.ok)).catch(() => setReadiness(false));
+
+        function qualityReportScope() {
+            return {
+                batch_id: document.getElementById('sealBatchInput').value.trim() || inspectionBatch(),
+                station_id: document.getElementById('stationFilter').value || null
+            };
+        }
+
+        function openQualityReport() {
+            const { batch_id, station_id } = qualityReportScope();
+            if (!batch_id) return alert('Enter an inspection batch ID first.');
+            const params = new URLSearchParams({ batch_id });
+            if (station_id) params.set('station_id', station_id);
+            window.open(`/audit/certificate?${params}`, '_blank', 'noopener');
+        }
 
         function switchTab(tab) {
             document.getElementById('tabImageBtn').classList.toggle('active', tab === 'image');
@@ -1140,16 +1179,39 @@
         async function handleImageUpload(e) {
             const file = e.target.files[0];
             if (!file) return;
+            const request = ++inspectionRequest;
             lastRawFile = file;
+            lastBoxImg = null;
+            lastHeatmapImg = null;
+            const imgEl = document.getElementById('annotatedImage');
+            const placeholder = document.querySelector('#imageViewer .viewer-placeholder');
+            imgEl.removeAttribute('src');
+            imgEl.style.display = 'none';
+            placeholder.textContent = 'Inspecting image…';
+            placeholder.style.display = '';
+            for (const id of ['metricDefects', 'metricLatency', 'metricCoverage', 'metricSeverity', 'metricModelVariant']) {
+                document.getElementById(id).textContent = '—';
+            }
+            const action = document.getElementById('actionTag');
+            action.textContent = 'PENDING';
+            action.style.color = 'var(--text-muted)';
+            action.style.background = 'transparent';
+            document.getElementById('actionText').textContent = 'Waiting for inspection result';
+            document.getElementById('defectsList').textContent = '';
 
             const formData = new FormData();
             formData.append("file", file);
+            const params = new URLSearchParams();
+            if (inspectionBatch()) params.set('batch_id', inspectionBatch());
 
             try {
-                const res = await fetch("/predict?conf=0.40", { method: "POST", body: formData });
+                const res = await fetch(`/predict?${params}`, { method: "POST", body: formData });
                 const data = await res.json();
+                if (request !== inspectionRequest) return;
 
+                if (res.status === 503) setReadiness(false);
                 if (!res.ok) throw new Error(data.detail || "Prediction failed");
+                setReadiness(true);
 
                 document.getElementById('metricDefects').innerText = data.defect_count;
                 document.getElementById('metricLatency').innerText = data.inference_ms + " ms";
@@ -1196,8 +1258,6 @@
                 lastBoxImg = data.annotated_image;
                 lastHeatmapImg = null;
 
-                const imgEl = document.getElementById('annotatedImage');
-                const placeholder = document.querySelector('#imageViewer .viewer-placeholder');
                 if (data.annotated_image) {
                     imgEl.src = data.annotated_image;
                     imgEl.style.display = 'block';
@@ -1208,7 +1268,7 @@
                 if (data.detections && data.detections.length > 0) {
                     listEl.innerHTML = data.detections.map(d => `
                         <div class="defect-item">
-                            <span class="defect-tag">${d.label.toUpperCase()}</span>
+                            <span class="defect-tag">${escapeHtml(d.label.toUpperCase())}</span>
                             <span style="font-family: monospace;">Conf: ${(d.confidence * 100).toFixed(1)}%</span>
                             <span style="color: var(--text-muted); font-size: 11px;">[${d.bbox.join(', ')}]</span>
                         </div>
@@ -1218,7 +1278,12 @@
                 }
 
             } catch (err) {
-                alert("Error during detection: " + err.message);
+                if (request !== inspectionRequest) return;
+                action.textContent = 'UNAVAILABLE';
+                action.style.color = 'var(--danger)';
+                placeholder.textContent = 'Inspection unavailable';
+                document.getElementById('actionText').textContent = err.message;
+                document.getElementById('defectsList').textContent = 'Inspection produced no result.';
             }
         }
 
@@ -1226,15 +1291,16 @@
             const imgEl = document.getElementById('annotatedImage');
             if (view === 'box' && lastBoxImg) {
                 imgEl.src = lastBoxImg;
-            } else if (view === 'heatmap' && lastRawFile) {
+            } else if (view === 'heatmap' && lastRawFile && lastBoxImg) {
                 if (lastHeatmapImg) {
                     imgEl.src = lastHeatmapImg;
                 } else {
                     const fd = new FormData();
+                    const request = inspectionRequest;
                     fd.append("file", lastRawFile);
-                    const res = await fetch("/explain?conf=0.40", { method: "POST", body: fd });
+                    const res = await fetch("/explain", { method: "POST", body: fd });
                     const data = await res.json();
-                    if (data.annotated_image) {
+                    if (request === inspectionRequest && res.ok && data.annotated_image) {
                         lastHeatmapImg = data.annotated_image;
                         imgEl.src = lastHeatmapImg;
                     }
@@ -1245,7 +1311,10 @@
         async function loadAuditLogs() {
             try {
                 const stationVal = document.getElementById('stationFilter') ? document.getElementById('stationFilter').value : '';
-                const defectsUrl = stationVal ? `/audit/defects?limit=25&station_id=${encodeURIComponent(stationVal)}` : '/audit/defects?limit=25';
+                const scope = new URLSearchParams();
+                if (stationVal) scope.set('station_id', stationVal);
+                if (inspectionBatch()) scope.set('batch_id', inspectionBatch());
+                const defectsUrl = `/audit/defects?${new URLSearchParams([...scope, ['limit', '25']])}`;
 
                 const [
                     statsRes, logsRes, trendsRes, stationsRes, alRes,
@@ -1256,7 +1325,7 @@
                     thermalStatusRes, thermalProfileRes,
                     actuatorStatusRes
                 ] = await Promise.all([
-                    fetch("/audit/stats/summary"),
+                    fetch(`/audit/stats/summary?${scope}`),
                     fetch(defectsUrl),
                     fetch("/audit/stats/trends"),
                     fetch("/audit/stations"),
@@ -1331,9 +1400,6 @@
                     document.getElementById('canarySplitRange').value = canaryCfg.canary_percentage;
                     document.getElementById('splitValLabel').innerText = canaryCfg.canary_percentage + "%";
                 }
-                if (canaryCfg.canary_path && document.getElementById('canaryPathInput') && !document.getElementById('canaryPathInput').value) {
-                    document.getElementById('canaryPathInput').value = canaryCfg.canary_path;
-                }
 
                 if (canaryMet.champion) {
                     document.getElementById('champNameLabel').innerText = "Champion: " + (canaryMet.champion.model_name || "Production");
@@ -1358,7 +1424,7 @@
                 if (stations && stations.length > 0) {
                     stationTbody.innerHTML = stations.map(s => `
                         <tr>
-                            <td><span style="font-weight: 600;">${s.station_id}</span></td>
+                            <td><span style="font-weight: 600;">${escapeHtml(s.station_id)}</span></td>
                             <td>${s.total_inspections}</td>
                             <td>${s.defective_inspections}</td>
                             <td style="color: ${s.defect_rate_percent > 0 ? 'var(--danger)' : 'var(--success)'};">${s.defect_rate_percent}%</td>
@@ -1376,7 +1442,7 @@
                     paretoEl.innerHTML = trends.pareto_class_distribution.map(p => `
                         <div style="display: flex; flex-direction: column; gap: 4px;">
                             <div style="display: flex; justify-content: space-between; font-size: 12px;">
-                                <span style="font-weight: 600; text-transform: uppercase;">${p.class}</span>
+                                <span style="font-weight: 600; text-transform: uppercase;">${escapeHtml(p.class)}</span>
                                 <span style="font-family: monospace; color: var(--text-muted);">${p.count} incidents (${p.percentage_share}%)</span>
                             </div>
                             <div style="width: 100%; height: 8px; background: rgba(15, 23, 42, 0.6); border-radius: 4px; overflow: hidden;">
@@ -1395,11 +1461,13 @@
                 if (alSamples && alSamples.length > 0) {
                     alContainer.innerHTML = alSamples.map(s => `
                         <div style="min-width: 170px; background: rgba(15, 23, 42, 0.7); border: 1px solid var(--border); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 8px;">
-                            <img src="/active-learning/sample/${s.filename}" style="width: 100%; height: 110px; object-fit: cover; border-radius: 4px;" />
+                            <a href="/active-learning/sample/${encodeURIComponent(s.filename)}" target="_blank" rel="noopener" title="Open source image">
+                                <img src="/active-learning/sample/${encodeURIComponent(s.filename)}" alt="Review sample" style="width: 100%; height: 110px; object-fit: cover; border-radius: 4px;" />
+                            </a>
                             <div style="font-size: 11px; color: var(--text-muted); font-family: monospace;">Conf: ${(s.confidence_estimate * 100).toFixed(0)}%</div>
                             <div style="display: flex; gap: 6px;">
-                                <button onclick="reviewAL('${s.filename}', 'approve')" class="btn" style="padding: 3px 8px; font-size: 11px; flex: 1; justify-content: center; background: var(--success);">Keep</button>
-                                <button onclick="reviewAL('${s.filename}', 'discard')" class="btn btn-danger" style="padding: 3px 8px; font-size: 11px; flex: 1; justify-content: center;">Discard</button>
+                                <button data-file="${escapeHtml(s.filename)}" onclick="reviewAL(this.dataset.file, 'approve')" class="btn" style="padding: 3px 8px; font-size: 11px; flex: 1; justify-content: center; background: var(--success);">Verify box</button>
+                                <button data-file="${escapeHtml(s.filename)}" onclick="reviewAL(this.dataset.file, 'discard')" class="btn btn-danger" style="padding: 3px 8px; font-size: 11px; flex: 1; justify-content: center;">Discard</button>
                             </div>
                         </div>
                     `).join('');
@@ -1413,10 +1481,10 @@
                         <tr>
                             <td style="font-family: monospace;">${r.datetime_iso}</td>
                             <td>
-                                <span style="color: var(--text-muted);">${r.station_id}</span>
+                                <span style="color: var(--text-muted);">${escapeHtml(r.station_id)}</span>
                                 <span style="font-size: 9px; margin-left: 4px; padding: 1px 4px; border-radius: 3px; background: ${r.model_variant === 'canary' ? 'rgba(139,92,246,0.2)' : 'rgba(59,130,246,0.1)'}; color: ${r.model_variant === 'canary' ? '#a78bfa' : 'var(--accent)'}; font-family: monospace;">${(r.model_variant || 'CHAMPION').toUpperCase()}</span>
                             </td>
-                            <td><span class="defect-tag">${r.defect_class.toUpperCase()}</span></td>
+                            <td><span class="defect-tag">${escapeHtml(r.defect_class.toUpperCase())}</span></td>
                             <td style="font-family: monospace;">${(r.confidence * 100).toFixed(1)}%</td>
                             <td style="font-family: monospace; color: var(--text-muted);">[${r.bbox.join(', ')}]</td>
                             <td><a href="/audit/defects/${r.id}/crop" target="_blank" class="btn btn-secondary" style="padding: 3px 8px; font-size: 11px;">🔍 View ROI</a></td>
@@ -1541,9 +1609,9 @@
                             <tr>
                                 <td style="font-family: monospace; font-size: 11px;"><b>${o.order_id}</b></td>
                                 <td style="font-family: monospace; color: var(--text-muted); font-size: 11px;">${o.datetime_iso}</td>
-                                <td><span style="font-weight: 600; color: #fbbf24;">${o.suspect_subsystem}</span></td>
-                                <td><span style="font-size: 10px; padding: 2px 6px; border-radius: 4px; font-weight: 700; background: ${o.priority === 'HIGH' || o.priority === 'CRITICAL' ? 'rgba(239, 68, 68, 0.2)' : 'rgba(59, 130, 246, 0.2)'}; color: ${o.priority === 'HIGH' || o.priority === 'CRITICAL' ? 'var(--danger)' : 'var(--accent)'};">${o.priority}</span></td>
-                                <td style="font-size: 11px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${o.recommended_action}</td>
+                                <td><span style="font-weight: 600; color: #fbbf24;">${escapeHtml(o.suspect_subsystem)}</span></td>
+                                <td><span style="font-size: 10px; padding: 2px 6px; border-radius: 4px; font-weight: 700; background: ${o.priority === 'HIGH' || o.priority === 'CRITICAL' ? 'rgba(239, 68, 68, 0.2)' : 'rgba(59, 130, 246, 0.2)'}; color: ${o.priority === 'HIGH' || o.priority === 'CRITICAL' ? 'var(--danger)' : 'var(--accent)'};">${escapeHtml(o.priority)}</span></td>
+                                <td style="font-size: 11px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(o.recommended_action)}</td>
                                 <td><span style="font-size: 10px; padding: 2px 6px; border-radius: 4px; background: rgba(34, 197, 94, 0.2); color: var(--success); font-weight: 600;">${o.status}</span></td>
                             </tr>
                         `).join('');
@@ -1588,7 +1656,7 @@
                                 <tr>
                                     <td style="font-family: monospace; font-weight: 700; color: #60a5fa;">#${b.block_height}</td>
                                     <td style="font-family: monospace; font-size: 11px; color: var(--text-muted);">${b.datetime_iso}</td>
-                                    <td><span style="font-weight: 600; color: #fbbf24; font-family: monospace;">${b.batch_id || 'GENESIS'}</span></td>
+                                    <td><span style="font-weight: 600; color: #fbbf24; font-family: monospace;">${escapeHtml(b.batch_id || 'GENESIS')}</span></td>
                                     <td style="font-family: monospace; font-size: 11px; color: #e2e8f0;" title="${b.block_hash}">${b.block_hash.substring(0, 12)}...${b.block_hash.substring(56)}</td>
                                     <td style="font-family: monospace; font-size: 11px; color: #94a3b8;" title="${b.merkle_root}">${b.merkle_root.substring(0, 10)}...${b.merkle_root.substring(58)}</td>
                                     <td style="font-family: monospace;">${b.record_count}</td>
@@ -1721,17 +1789,17 @@
                         if (novelFlaws.candidates && novelFlaws.candidates.length > 0) {
                             nContainer.innerHTML = novelFlaws.candidates.map(c => `
                                 <div style="min-width: 200px; background: rgba(15, 23, 42, 0.7); border: 1px solid var(--border); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 8px;">
-                                    <img src="${c.thumbnail_url}" style="width: 100%; height: 110px; object-fit: cover; border-radius: 4px; border: 1px solid #334155;" onerror="this.src='/static/placeholder.jpg'" />
+                                    <img src="/anomaly/novel-flaws/${encodeURIComponent(c.filename)}/crop" alt="Quarantined flaw" style="width: 100%; height: 110px; object-fit: cover; border-radius: 4px; border: 1px solid #334155;" />
                                     <div style="display: flex; justify-content: space-between; align-items: center;">
                                         <span style="font-family: monospace; font-size: 11px; color: #f472b6; font-weight: 700;">Score: ${(c.anomaly_score * 100).toFixed(0)}%</span>
                                         <span style="font-size: 9px; padding: 1px 5px; border-radius: 3px; background: ${c.status === 'CLASSIFIED' ? 'rgba(34, 197, 94, 0.2)' : 'rgba(236, 72, 153, 0.2)'}; color: ${c.status === 'CLASSIFIED' ? 'var(--success)' : '#f472b6'};">${c.status}</span>
                                     </div>
-                                    <div style="font-size: 10px; color: var(--text-muted); font-family: monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${c.filename}</div>
+                                    <div style="font-size: 10px; color: var(--text-muted); font-family: monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(c.filename)}</div>
                                     ${c.status === 'PENDING_REVIEW' ? `
                                         <div style="display: flex; gap: 4px; flex-wrap: wrap;">
-                                            <button onclick="reviewNovelFlaw('${c.filename}', 'promote', 'roll_chatter')" class="btn" style="padding: 2px 6px; font-size: 10px; flex: 1; justify-content: center; background: #7c3aed;">Chatter</button>
-                                            <button onclick="reviewNovelFlaw('${c.filename}', 'promote', 'oil_stain')" class="btn" style="padding: 2px 6px; font-size: 10px; flex: 1; justify-content: center; background: #2563eb;">Oil Stain</button>
-                                            <button onclick="reviewNovelFlaw('${c.filename}', 'discard')" class="btn btn-danger" style="padding: 2px 6px; font-size: 10px; flex: 1; justify-content: center;">Discard</button>
+                                            <button data-file="${escapeHtml(c.filename)}" onclick="reviewNovelFlaw(this.dataset.file, 'promote', 'roll_chatter')" class="btn" style="padding: 2px 6px; font-size: 10px; flex: 1; justify-content: center; background: #7c3aed;">Chatter</button>
+                                            <button data-file="${escapeHtml(c.filename)}" onclick="reviewNovelFlaw(this.dataset.file, 'promote', 'oil_stain')" class="btn" style="padding: 2px 6px; font-size: 10px; flex: 1; justify-content: center; background: #2563eb;">Oil Stain</button>
+                                            <button data-file="${escapeHtml(c.filename)}" onclick="reviewNovelFlaw(this.dataset.file, 'discard')" class="btn btn-danger" style="padding: 2px 6px; font-size: 10px; flex: 1; justify-content: center;">Discard</button>
                                         </div>
                                     ` : `<div style="font-size: 11px; color: var(--success); font-weight: 600;">✓ Promoted: ${c.classified_as || 'classified'}</div>`}
                                 </div>
@@ -1807,7 +1875,7 @@
                 if (actuatorStatus) {
                     const asb = document.getElementById('actuatorSyncBadge');
                     if (asb) {
-                        asb.innerText = `ENCODER SYNCED • ${actuatorStatus.encoder_resolution_pulses_per_m} PULSES/M`;
+                        asb.innerText = `ENCODER CONFIG • ${actuatorStatus.encoder_resolution_pulses_per_m} PULSES/M`;
                     }
                     const aspb = document.getElementById('actuatorSpeedBadge');
                     if (aspb) {
@@ -1823,11 +1891,12 @@
                     }
                     const atf = document.getElementById('actuatorTotalFired');
                     if (atf) {
-                        atf.innerText = `${actuatorStatus.total_triggers_fired} Fired`;
+                        atf.innerText = `${actuatorStatus.total_triggers_calculated} calculated`;
                     }
                     const ama = document.getElementById('actuatorMeanAccuracy');
                     if (ama) {
-                        ama.innerText = `±${actuatorStatus.mean_positional_accuracy_mm.toFixed(1)} mm`;
+                        ama.innerText = actuatorStatus.mean_positional_accuracy_mm == null
+                            ? 'Unavailable' : `±${actuatorStatus.mean_positional_accuracy_mm.toFixed(1)} mm`;
                     }
                 }
             } catch (err) {
@@ -2051,7 +2120,7 @@
                             <td style="padding: 4px;">${ev.target_strip_meter.toFixed(2)}m</td>
                             <td style="padding: 4px; color: ${Math.abs(ev.displacement_error_mm) < 5 ? '#34d399' : '#fbbf24'};">${ev.displacement_error_mm > 0 ? '+' : ''}${ev.displacement_error_mm.toFixed(1)}mm</td>
                             <td style="padding: 4px; color: var(--text-muted);">${ev.valve_lead_compensated_ms.toFixed(0)}ms</td>
-                            <td style="padding: 4px;"><span style="color: #34d399; font-weight: 700;">TRIGGERED</span></td>
+                            <td style="padding: 4px;"><span style="color: #34d399; font-weight: 700;">${escapeHtml(ev.execution_status)}</span></td>
                         </tr>
                     `).join("");
                 }
@@ -2062,20 +2131,21 @@
             }
         }
 
-        async function saveCanaryConfig(enableIt = true) {
+        async function saveCanaryConfig() {
             const split = parseFloat(document.getElementById('canarySplitRange').value);
             const path = document.getElementById('canaryPathInput').value.trim();
             try {
-                const res = await fetch("/canary/config", {
+                const res = await adminFetch("/canary/config", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({
-                        enabled: enableIt,
+                        enabled: !path && split > 0,
                         canary_percentage: split,
                         canary_path: path || null
                     })
                 });
                 if (res.ok) {
+                    document.getElementById('canaryPathInput').value = '';
                     loadAuditLogs();
                 } else {
                     const err = await res.json();
@@ -2088,7 +2158,7 @@
 
         async function rollbackCanary() {
             try {
-                const res = await fetch("/canary/rollback", { method: "POST" });
+                const res = await adminFetch("/canary/rollback", { method: "POST" });
                 if (res.ok) {
                     loadAuditLogs();
                 } else {
@@ -2103,7 +2173,7 @@
         async function promoteCanary() {
             if (!confirm("Are you sure you want to promote the Challenger model to primary Champion? 100% traffic will route to this model.")) return;
             try {
-                const res = await fetch("/canary/promote", { method: "POST" });
+                const res = await adminFetch("/canary/promote", { method: "POST" });
                 if (res.ok) {
                     alert("🏆 Challenger model successfully promoted to Champion!");
                     loadAuditLogs();
@@ -2118,10 +2188,23 @@
 
         async function reviewAL(filename, action) {
             try {
-                const res = await fetch("/active-learning/review", {
+                const review = { filename, action };
+                if (action === 'approve') {
+                    const label = prompt('Verified class (crazing, inclusion, patches, pitted_surface, rolled-in_scale, scratches)');
+                    if (!label?.trim()) return;
+                    const box = prompt('Verified bounding box in image pixels (x1, y1, x2, y2)');
+                    if (!box?.trim()) return;
+                    const coordinates = box.trim().split(/[,\s]+/).map(Number);
+                    if (coordinates.length !== 4 || !coordinates.every(Number.isFinite)) {
+                        throw new Error('Enter four numeric pixel coordinates.');
+                    }
+                    review.verified_class = label.trim();
+                    review.verified_bbox = coordinates;
+                }
+                const res = await adminFetch("/active-learning/review", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ filename, action, verified_class: "reviewed_defect" })
+                    body: JSON.stringify(review)
                 });
                 if (res.ok) {
                     loadAuditLogs();
@@ -2150,7 +2233,7 @@
             btn.innerText = "⏳ Initializing...";
 
             try {
-                const res = await fetch("/retrain/trigger", {
+                const res = await adminFetch("/retrain/trigger", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({
@@ -2237,11 +2320,11 @@
 
             if (badge) {
                 if (job.status === "COMPLETED") {
-                    badge.innerText = "COMPLETE (SLA VERIFIED)";
+                    badge.innerText = job.dry_run ? "DRY RUN COMPLETE" : "COMPLETE (GATE PASSED)";
                     badge.style.background = "rgba(16, 185, 129, 0.25)";
                     badge.style.color = "#34d399";
                 } else if (job.status === "FAILED") {
-                    badge.innerText = "FAILED (GATE REJECTED)";
+                    badge.innerText = job.gate_passed === false ? "FAILED (GATE REJECTED)" : "FAILED";
                     badge.style.background = "rgba(239, 68, 68, 0.25)";
                     badge.style.color = "var(--danger)";
                 } else {
@@ -2253,6 +2336,8 @@
 
             if (metLabel && job.map50 !== null && job.map50 !== undefined) {
                 metLabel.innerText = `mAP@50: ${(job.map50 * 100).toFixed(1)}% | Gate: ${job.gate_passed ? "PASS ✓" : "FAIL ✗"} | Canary: ${job.canary_mounted ? "MOUNTED 🐥" : "OFF"}`;
+            } else if (metLabel) {
+                metLabel.innerText = "Measurements unavailable";
             }
 
             if (logsPre && job.logs && job.logs.length > 0) {
@@ -2329,13 +2414,13 @@
         }
 
         async function sealBatchToLedger() {
-            const input = document.getElementById('sealBatchInput');
-            const batchId = (input ? input.value : "").trim() || `BATCH-${Date.now()}`;
+            const scope = qualityReportScope();
+            if (!scope.batch_id) return alert('Enter the batch ID used during inspection.');
             try {
-                const res = await fetch("/ledger/seal", {
+                const res = await adminFetch("/ledger/seal", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ batch_id: batchId, notes: "Cryptographic batch seal from UI console" })
+                    body: JSON.stringify(scope)
                 });
                 if (!res.ok) {
                     const err = await res.json();
@@ -2395,7 +2480,7 @@
                 assignedClass = input.trim();
             }
             try {
-                const res = await fetch("/anomaly/classify-novel", {
+                const res = await adminFetch("/anomaly/classify-novel", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ filename, action, assigned_class: assignedClass })
@@ -2437,7 +2522,9 @@
                     video.play();
                     
                     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-                    ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws/stream`);
+                    const params = new URLSearchParams();
+                    if (inspectionBatch()) params.set('batch_id', inspectionBatch());
+                    ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws/stream?${params}`);
 
                     ws.onopen = () => {
                         isStreaming = true;
@@ -2446,6 +2533,19 @@
                         placeholder.style.display = 'none';
                         streamImg.style.display = 'block';
                         sendStreamFrames();
+                    };
+
+                    ws.onclose = event => {
+                        if (event.code === 1013) setReadiness(false);
+                        isStreaming = false;
+                        videoStream?.getTracks().forEach(track => track.stop());
+                        btn.innerText = 'Start Live Camera';
+                        btn.classList.remove('btn-danger');
+                        streamImg.style.display = 'none';
+                        placeholder.style.display = 'block';
+                        if (event.code !== 1000) {
+                            placeholder.textContent = event.reason || 'Live inspection disconnected';
+                        }
                     };
 
                     ws.onmessage = (event) => {

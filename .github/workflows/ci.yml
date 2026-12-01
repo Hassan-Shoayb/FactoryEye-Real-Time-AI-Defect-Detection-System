@@ -2,42 +2,70 @@ name: FactoryEye CI & Model Governance
 
 on:
   push:
-    branches: [ main ]
+    branches: [main, 'codex/**']
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_model_gate:
+        description: Evaluate configured checkpoints on the validation runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Code
+      - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: 'pip'
+          cache: pip
 
-      - name: Install System Dependencies
+      - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1 libglib2.0-0
+          sudo apt-get install -y libgl1 libglib2.0-0t64
 
-      - name: Install Python Dependencies
+      - name: Install Python dependencies
         run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements.txt
 
-      - name: Run API Automated Tests
-        run: |
-          python tests/test_api.py
+      - name: Run automated tests
+        env:
+          SLACK_WEBHOOK_URL: ''
+          YOLO_OFFLINE: 'True'
+        run: python -m pytest -q
 
-      - name: Verify Model Loading & Liveness
-        run: |
-          python -c "from api.inference import engine; assert engine.model_loaded, 'Model must load successfully'"
+  model_gate:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_model_gate && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, factoryeye-validation]
+    environment: model-validation
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-      - name: Test Model Governance & SLA Gate
-        run: |
-          python scripts/model_gate.py --champion yolov8n.pt --challenger yolov8n.pt --max-latency 100.0
-
+      - name: Evaluate release checkpoints
+        env:
+          FACTORYEYE_GATE_CHAMPION: ${{ vars.FACTORYEYE_GATE_CHAMPION }}
+          FACTORYEYE_GATE_CANDIDATE: ${{ vars.FACTORYEYE_GATE_CANDIDATE }}
+          FACTORYEYE_GATE_DATA: ${{ vars.FACTORYEYE_GATE_DATA }}
+          FACTORYEYE_GATE_DEVICE: ${{ vars.FACTORYEYE_GATE_DEVICE || 'cpu' }}
+          FACTORYEYE_GATE_CONFIDENCE: ${{ vars.FACTORYEYE_GATE_CONFIDENCE || '0.50' }}
+          FACTORYEYE_GATE_MAX_LATENCY: ${{ vars.FACTORYEYE_GATE_MAX_LATENCY || '30' }}
+          YOLO_OFFLINE: 'True'
+        run: >
+          python3 scripts/model_gate.py
+          --champion "${FACTORYEYE_GATE_CHAMPION:?Set the champion checkpoint path}"
+          --challenger "${FACTORYEYE_GATE_CANDIDATE:?Set the candidate checkpoint path}"
+          --data "${FACTORYEYE_GATE_DATA:?Set the dataset YAML path}"
+          --device "$FACTORYEYE_GATE_DEVICE"
+          --confidence "$FACTORYEYE_GATE_CONFIDENCE"
+          --max-latency "$FACTORYEYE_GATE_MAX_LATENCY"

@@ -2,15 +2,39 @@ import sqlite3
 import time
 import io
 import csv
-import json
+import hashlib
 import logging
+from contextlib import closing
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
+
+import cv2
+import numpy as np
 
 logger = logging.getLogger("factoryeye.database")
 
 DB_DIR = Path("data")
 DB_PATH = DB_DIR / "factoryeye_audit.db"
+
+
+def _encode_crop(frame: np.ndarray, bbox: Tuple[int, int, int, int]) -> Optional[bytes]:
+    height, width = frame.shape[:2]
+    x1, y1, x2, y2 = bbox
+    if max(0, x1) >= min(width, x2) or max(0, y1) >= min(height, y2):
+        return None
+
+    padding = 25
+    crop = frame[max(0, y1 - padding):min(height, y2 + padding),
+                 max(0, x1 - padding):min(width, x2 + padding)]
+    scale = min(1.0, 512 / max(crop.shape[:2]))
+    if scale < 1:
+        crop = cv2.resize(crop, (max(1, int(crop.shape[1] * scale)),
+                                 max(1, int(crop.shape[0] * scale))), interpolation=cv2.INTER_AREA)
+    encoded, jpeg = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not encoded:
+        raise ValueError("Could not encode inspection evidence.")
+    return jpeg.tobytes()
+
 
 class DefectAuditDatabase:
     """
@@ -28,7 +52,9 @@ class DefectAuditDatabase:
         return conn
 
     def init_db(self):
-        with self.get_connection() as conn:
+        with closing(self.get_connection()) as conn, conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS inspection_events (
@@ -40,7 +66,9 @@ class DefectAuditDatabase:
                     defect_count INTEGER NOT NULL,
                     defect_detected INTEGER NOT NULL,
                     inference_ms REAL NOT NULL,
-                    model_variant TEXT DEFAULT 'champion'
+                    model_variant TEXT DEFAULT 'champion',
+                    batch_id TEXT,
+                    model_sha256 TEXT
                 )
             """)
             cursor.execute("""
@@ -56,29 +84,32 @@ class DefectAuditDatabase:
                     bbox_x2 INTEGER,
                     bbox_y2 INTEGER,
                     model_variant TEXT DEFAULT 'champion',
+                    crop_jpeg BLOB,
                     FOREIGN KEY (inspection_id) REFERENCES inspection_events(id)
                 )
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_defect_class ON defect_records(defect_class)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_defect_timestamp ON defect_records(timestamp_utc)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_inspection_timestamp ON inspection_events(timestamp_utc)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_defect_inspection ON defect_records(inspection_id)")
 
             # Dynamic column migration safety check
             cursor.execute("PRAGMA table_info(inspection_events)")
             insp_cols = [row["name"] for row in cursor.fetchall()]
             if "model_variant" not in insp_cols:
-                try:
-                    cursor.execute("ALTER TABLE inspection_events ADD COLUMN model_variant TEXT DEFAULT 'champion'")
-                except Exception:
-                    pass
+                cursor.execute("ALTER TABLE inspection_events ADD COLUMN model_variant TEXT DEFAULT 'champion'")
+            if "batch_id" not in insp_cols:
+                cursor.execute("ALTER TABLE inspection_events ADD COLUMN batch_id TEXT")
+            if "model_sha256" not in insp_cols:
+                cursor.execute("ALTER TABLE inspection_events ADD COLUMN model_sha256 TEXT")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_inspection_batch ON inspection_events(batch_id, station_id, id)")
 
             cursor.execute("PRAGMA table_info(defect_records)")
             rec_cols = [row["name"] for row in cursor.fetchall()]
             if "model_variant" not in rec_cols:
-                try:
-                    cursor.execute("ALTER TABLE defect_records ADD COLUMN model_variant TEXT DEFAULT 'champion'")
-                except Exception:
-                    pass
+                cursor.execute("ALTER TABLE defect_records ADD COLUMN model_variant TEXT DEFAULT 'champion'")
+            if "crop_jpeg" not in rec_cols:
+                cursor.execute("ALTER TABLE defect_records ADD COLUMN crop_jpeg BLOB")
 
             conn.commit()
             logger.info(f"✓ Defect audit database initialized at {self.db_path}")
@@ -90,33 +121,44 @@ class DefectAuditDatabase:
         inference_ms: float,
         source: str = "REST API",
         station_id: str = "STATION_01",
-        model_variant: str = "champion"
+        model_variant: str = "champion",
+        *,
+        batch_id: Optional[str] = None,
+        frame: Optional[np.ndarray] = None,
+        model_sha256: Optional[str] = None,
     ) -> int:
         now = time.time()
         datetime_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
-        
-        with self.get_connection() as conn:
+        defects = []
+        for detection in detections:
+            if isinstance(detection, dict):
+                label = detection.get("label", "")
+                confidence = detection.get("confidence", 0.0)
+                bbox = detection.get("bbox", [])
+            else:
+                label = detection.label
+                confidence = detection.confidence
+                bbox = detection.bbox
+            box = tuple(bbox) if len(bbox) == 4 else (0, 0, 0, 0)
+            crop = _encode_crop(frame, box) if frame is not None else None
+            defects.append((label, confidence, *box, model_variant, crop))
+
+        with closing(self.get_connection()) as conn, conn:
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT INTO inspection_events 
-                (timestamp_utc, datetime_iso, station_id, source, defect_count, defect_detected, inference_ms, model_variant)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (now, datetime_iso, station_id, source, defect_count, 1 if defect_count > 0 else 0, inference_ms, model_variant))
+                INSERT INTO inspection_events
+                (timestamp_utc, datetime_iso, station_id, source, defect_count, defect_detected,
+                 inference_ms, model_variant, batch_id, model_sha256)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (now, datetime_iso, station_id, source, defect_count, int(defect_count > 0),
+                  inference_ms, model_variant, batch_id, model_sha256))
             inspection_id = cursor.lastrowid
-
-            for d in detections:
-                label = d.get("label", "") if isinstance(d, dict) else getattr(d, "label", "")
-                conf = d.get("confidence", 0.0) if isinstance(d, dict) else getattr(d, "confidence", 0.0)
-                bbox = d.get("bbox", [0, 0, 0, 0]) if isinstance(d, dict) else getattr(d, "bbox", [0, 0, 0, 0])
-                x1, y1, x2, y2 = bbox if len(bbox) == 4 else (0, 0, 0, 0)
-
-                cursor.execute("""
-                    INSERT INTO defect_records
-                    (inspection_id, timestamp_utc, station_id, defect_class, confidence, bbox_x1, bbox_y1, bbox_x2, bbox_y2, model_variant)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (inspection_id, now, station_id, label, conf, x1, y1, x2, y2, model_variant))
-            
-            conn.commit()
+            cursor.executemany("""
+                INSERT INTO defect_records
+                (inspection_id, timestamp_utc, station_id, defect_class, confidence, bbox_x1,
+                 bbox_y1, bbox_x2, bbox_y2, model_variant, crop_jpeg)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, [(inspection_id, now, station_id, *defect) for defect in defects])
             return inspection_id
 
     def query_defects(
@@ -125,32 +167,39 @@ class DefectAuditDatabase:
         offset: int = 0,
         defect_class: Optional[str] = None,
         min_confidence: float = 0.0,
-        station_id: Optional[str] = None
+        station_id: Optional[str] = None,
+        batch_id: Optional[str] = None,
     ) -> Tuple[List[Dict], int]:
-        with self.get_connection() as conn:
+        with closing(self.get_connection()) as conn:
+            conn.execute("BEGIN")
             cursor = conn.cursor()
-            conditions = ["confidence >= ?"]
+            conditions = ["d.confidence >= ?"]
             params = [min_confidence]
 
             if defect_class:
-                conditions.append("defect_class = ?")
+                conditions.append("d.defect_class = ?")
                 params.append(defect_class)
 
             if station_id:
-                conditions.append("station_id = ?")
+                conditions.append("d.station_id = ?")
                 params.append(station_id)
+
+            if batch_id is not None:
+                conditions.append("i.batch_id = ?")
+                params.append(batch_id)
 
             where_clause = " AND ".join(conditions)
 
-            cursor.execute(f"SELECT COUNT(*) FROM defect_records WHERE {where_clause}", params)
+            defect_source = "defect_records d LEFT JOIN inspection_events i ON i.id = d.inspection_id"
+            cursor.execute(f"SELECT COUNT(*) FROM {defect_source} WHERE {where_clause}", params)
             total = cursor.fetchone()[0]
 
             query = f"""
-                SELECT id, inspection_id, timestamp_utc, station_id, defect_class, confidence,
-                       bbox_x1, bbox_y1, bbox_x2, bbox_y2, model_variant
-                FROM defect_records
+                SELECT d.id, d.inspection_id, d.timestamp_utc, d.station_id, d.defect_class, d.confidence,
+                       d.bbox_x1, d.bbox_y1, d.bbox_x2, d.bbox_y2, d.model_variant, i.batch_id, i.model_sha256
+                FROM {defect_source}
                 WHERE {where_clause}
-                ORDER BY timestamp_utc DESC
+                ORDER BY d.timestamp_utc DESC, d.id DESC
                 LIMIT ? OFFSET ?
             """
             params.extend([limit, offset])
@@ -165,6 +214,8 @@ class DefectAuditDatabase:
                     "timestamp_utc": r["timestamp_utc"],
                     "datetime_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(r["timestamp_utc"])),
                     "station_id": r["station_id"],
+                    "batch_id": r["batch_id"],
+                    "model_sha256": r["model_sha256"],
                     "defect_class": r["defect_class"],
                     "confidence": round(r["confidence"], 4),
                     "bbox": [r["bbox_x1"], r["bbox_y1"], r["bbox_x2"], r["bbox_y2"]],
@@ -196,38 +247,91 @@ class DefectAuditDatabase:
                 "bbox": [r["bbox_x1"], r["bbox_y1"], r["bbox_x2"], r["bbox_y2"]]
             }
 
-    def get_summary_stats(self) -> Dict:
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*), SUM(defect_detected), AVG(inference_ms) FROM inspection_events")
-            row = cursor.fetchone()
-            total_inspections = row[0] or 0
-            defective_inspections = row[1] or 0
-            avg_latency = row[2] or 0.0
+    def get_defect_crop(self, defect_id: int) -> Optional[bytes]:
+        with closing(self.get_connection()) as conn:
+            row = conn.execute("SELECT crop_jpeg FROM defect_records WHERE id = ?", (defect_id,)).fetchone()
+            return row["crop_jpeg"] if row else None
 
-            defect_rate = round((defective_inspections / total_inspections * 100), 2) if total_inspections > 0 else 0.0
-            quality_yield = round(100.0 - defect_rate, 2) if total_inspections > 0 else 100.0
+    @staticmethod
+    def _inspection_scope(batch_id, station_id, through_inspection_id):
+        conditions = []
+        params = []
+        for predicate, value in (("i.batch_id = ?", batch_id), ("i.station_id = ?", station_id),
+                                 ("i.id <= ?", through_inspection_id)):
+            if value is not None:
+                conditions.append(predicate)
+                params.append(value)
+        return ("WHERE " + " AND ".join(conditions) if conditions else ""), params
 
-            cursor.execute("""
-                SELECT defect_class, COUNT(*) as count, AVG(confidence) as avg_conf
-                FROM defect_records
-                GROUP BY defect_class
-                ORDER BY count DESC
-            """)
-            class_breakdown = [
-                {"class": r["defect_class"], "count": r["count"], "avg_confidence": round(r["avg_conf"], 4)}
-                for r in cursor.fetchall()
-            ]
+    def get_batch_evidence(
+        self,
+        conn: sqlite3.Connection,
+        batch_id: str,
+        station_id: Optional[str],
+        through_inspection_id: Optional[int] = None,
+    ) -> List[Dict]:
+        """Read an ordered snapshot, including clean inspections and original crop digests."""
+        scope, params = self._inspection_scope(batch_id, station_id, through_inspection_id)
+        inspections = {}
+        for row in conn.execute(f"""
+            SELECT i.id, i.timestamp_utc, i.datetime_iso, i.station_id, i.source, i.defect_count,
+                   i.defect_detected, i.inference_ms, i.model_variant, i.batch_id, i.model_sha256
+            FROM inspection_events i {scope} ORDER BY i.id
+        """, params):
+            inspections[row["id"]] = {**dict(row), "defects": []}
 
-            return {
-                "total_inspections": total_inspections,
-                "clean_inspections": total_inspections - defective_inspections,
-                "defective_inspections": defective_inspections,
-                "defect_rate_percent": defect_rate,
-                "quality_yield_percent": quality_yield,
-                "mean_inference_ms": round(avg_latency, 2),
-                "defect_class_breakdown": class_breakdown
-            }
+        for row in conn.execute(f"""
+            SELECT d.id, d.inspection_id, d.timestamp_utc, d.station_id, d.defect_class, d.confidence,
+                   d.bbox_x1, d.bbox_y1, d.bbox_x2, d.bbox_y2, d.model_variant, d.crop_jpeg
+            FROM defect_records d JOIN inspection_events i ON i.id = d.inspection_id
+            {scope} ORDER BY d.id
+        """, params):
+            defect = dict(row)
+            jpeg = defect.pop("crop_jpeg")
+            defect["crop_sha256"] = hashlib.sha256(jpeg).hexdigest() if jpeg is not None else None
+            inspections[row["inspection_id"]]["defects"].append(defect)
+        return list(inspections.values())
+
+    def get_summary_stats(
+        self,
+        batch_id: Optional[str] = None,
+        station_id: Optional[str] = None,
+        *,
+        connection: Optional[sqlite3.Connection] = None,
+    ) -> Dict:
+        if connection is None:
+            with closing(self.get_connection()) as conn:
+                conn.execute("BEGIN")
+                return self.get_summary_stats(batch_id, station_id, connection=conn)
+
+        scope, params = self._inspection_scope(batch_id, station_id, None)
+        row = connection.execute(f"""
+            SELECT COUNT(*), SUM(defect_detected), AVG(inference_ms) FROM inspection_events i {scope}
+        """, params).fetchone()
+        total_inspections, defective_inspections, avg_latency = (value or 0 for value in row)
+        defect_rate = round(defective_inspections / total_inspections * 100, 2) if total_inspections else 0.0
+
+        class_rows = connection.execute(f"""
+            SELECT d.defect_class, COUNT(*) AS count, AVG(d.confidence) AS avg_conf
+            FROM defect_records d LEFT JOIN inspection_events i ON i.id = d.inspection_id
+            {scope}
+            GROUP BY d.defect_class
+            ORDER BY count DESC, d.defect_class
+        """, params)
+        class_breakdown = [
+            {"class": row["defect_class"], "count": row["count"], "avg_confidence": round(row["avg_conf"], 4)}
+            for row in class_rows
+        ]
+
+        return {
+            "total_inspections": total_inspections,
+            "clean_inspections": total_inspections - defective_inspections,
+            "defective_inspections": defective_inspections,
+            "defect_rate_percent": defect_rate,
+            "quality_yield_percent": round(100.0 - defect_rate, 2),
+            "mean_inference_ms": round(avg_latency, 2),
+            "defect_class_breakdown": class_breakdown,
+        }
 
     def get_defect_trends(self) -> Dict:
         """
@@ -323,14 +427,14 @@ class DefectAuditDatabase:
         records, _ = self.query_defects(limit=10000, offset=0)
         output = io.StringIO()
         writer = csv.writer(output)
-        writer.writerow(["ID", "Inspection_ID", "Datetime_UTC", "Station_ID", "Defect_Class", "Confidence", "BBox_X1", "BBox_Y1", "BBox_X2", "BBox_Y2", "Model_Variant"])
+        writer.writerow(["ID", "Inspection_ID", "Datetime_UTC", "Station_ID", "Defect_Class", "Confidence", "BBox_X1", "BBox_Y1", "BBox_X2", "BBox_Y2", "Model_Variant", "Batch_ID", "Model_SHA256"])
 
         for r in records:
             writer.writerow([
                 r["id"], r["inspection_id"], r["datetime_iso"], r["station_id"],
                 r["defect_class"], r["confidence"],
                 r["bbox"][0], r["bbox"][1], r["bbox"][2], r["bbox"][3],
-                r.get("model_variant", "champion")
+                r.get("model_variant", "champion"), r["batch_id"], r["model_sha256"],
             ])
         return output.getvalue()
 

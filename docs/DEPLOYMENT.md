@@ -44,7 +44,7 @@ docker compose -f docker/docker-compose.yml ps
 docker compose -f docker/docker-compose.yml logs -f api
 
 # Query health probe
-curl http://localhost:8000/health
+curl --fail http://localhost:8000/ready
 ```
 
 ---
@@ -134,7 +134,7 @@ spec:
             name: factoryeye-config
         readinessProbe:
           httpGet:
-            path: /health
+            path: /ready
             port: 8000
           initialDelaySeconds: 10
           periodSeconds: 5

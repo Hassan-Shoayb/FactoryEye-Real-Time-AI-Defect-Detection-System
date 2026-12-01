@@ -9,12 +9,13 @@ from typing import List, Optional, Dict
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, UploadFile, Query, WebSocket, WebSocketDisconnect, HTTPException, Response, Header
+from fastapi import Depends, FastAPI, File, UploadFile, Query, Request, WebSocket, WebSocketDisconnect, HTTPException, Response, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse, PlainTextResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from api.config import API_VERSION, CONFIDENCE_THRESHOLD, MODEL_PATH, DEVICE
+from api.config import API_VERSION, CONFIDENCE_THRESHOLD
+from api.auth import require_admin
 from api.schemas import (
     PredictResponse, VideoPredictResponse, VideoFrameResult, HealthResponse, Detection,
     AuditQueryResponse, DefectStatsSummary, ActiveLearningSample, ActiveLearningReviewRequest,
@@ -31,11 +32,11 @@ from api.schemas import (
     ThermalCalibrationConfig, ThermalCalibrationUpdate, ThermalCorrelatedDefect, ThermalProfileResponse, ThermalInspectResponse, ThermalStatusResponse,
     ActuatorStationConfig, ActuatorStationUpdate, TrackedFlawItem, ActuatorTriggerEvent, EncoderTickRequest, RegisterFlawRequest, ActuatorSyncStatusResponse, ActuatorSimulationRequest, ActuatorSimulationResponse
 )
-from api.inference import engine
+from api.inference import engine, ModelUnavailableError
 from api.canary import canary_router
-from api.retrain import retraining_orchestrator
+from api.retrain import RetrainingBusyError, retraining_orchestrator
 from api.rca import rca_engine
-from api.ledger import ledger_engine
+from api.ledger import BatchNotFoundError, LedgerIntegrityError, ledger_engine
 from api.digital_twin import digital_twin_engine
 from api.anomaly_detector import anomaly_detector
 from api.multicam import multicam_engine
@@ -58,8 +59,8 @@ logger = logging.getLogger("factoryeye.api")
 async def lifespan(app: FastAPI):
     logger.info("🚀 FactoryEye Defect Detection API initializing...")
     if not engine.model_loaded:
-        engine.load_model()
-    logger.info(f"✓ Active model: {engine.model_path} ({engine.backend_type})")
+        await asyncio.to_thread(engine.load_model)
+    logger.info("Inspection readiness on startup: %s", engine.model_loaded)
     yield
     for worker in list(active_rtsp_workers.values()):
         worker.stop()
@@ -81,15 +82,32 @@ app.add_middleware(
 )
 
 # ── 1. Health Probe ─────────────────────────────────────────────────────────
+def model_health(status: str) -> HealthResponse:
+    champion = canary_router.get_champion()
+    return HealthResponse(
+        status=status,
+        model_loaded=champion.model_loaded,
+        model_path=str(champion.model_path),
+        version=API_VERSION,
+        device=f"{champion.device} ({champion.backend_type})",
+        model_sha256=champion.model_sha256,
+    )
+
 @app.get("/health", response_model=HealthResponse, tags=["Health"])
 async def health_check():
-    return HealthResponse(
-        status="ok",
-        model_loaded=engine.model_loaded,
-        model_path=str(engine.model_path),
-        version=API_VERSION,
-        device=f"{engine.device} ({engine.backend_type})"
-    )
+    return model_health("ok")
+
+@app.get("/ready", response_model=HealthResponse, responses={503: {"model": HealthResponse}}, tags=["Health"])
+async def readiness_check(response: Response):
+    health = model_health("ready")
+    if not health.model_loaded:
+        health.status = "unavailable"
+        response.status_code = 503
+    return health
+
+@app.exception_handler(ModelUnavailableError)
+async def handle_model_unavailable(_request: Request, exc: ModelUnavailableError):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 # ── 2. Prometheus Metrics & Hardware Telemetry ──────────────────────────────
 @app.get("/metrics", response_class=PlainTextResponse, tags=["Observability"])
@@ -107,6 +125,7 @@ async def get_system_hardware_info():
     import torch
 
     mem = psutil.virtual_memory()
+    champion = canary_router.get_champion()
     return {
         "platform": platform.platform(),
         "python_version": platform.python_version(),
@@ -117,10 +136,10 @@ async def get_system_hardware_info():
         "ram_percent": mem.percent,
         "cuda_available": torch.cuda.is_available() if hasattr(torch, "cuda") else False,
         "mps_available": getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available(),
-        "inference_device": str(engine.device),
-        "backend_type": engine.backend_type,
-        "model_loaded": engine.model_loaded,
-        "model_path": str(engine.model_path)
+        "inference_device": str(champion.device),
+        "backend_type": champion.backend_type,
+        "model_loaded": champion.model_loaded,
+        "model_path": str(champion.model_path)
     }
 
 # ── 3. Data Drift & MLOps Stats ─────────────────────────────────────────────
@@ -136,15 +155,16 @@ async def get_active_learning_queue(limit: int = Query(50, ge=1, le=200)):
 @app.get("/active-learning/sample/{filename}", tags=["MLOps"])
 async def get_active_learning_sample_image(filename: str):
     """Serves the raw image of an active learning sample for human inspection."""
-    img_path = drift_monitor.queue_dir / filename
-    if not img_path.exists():
+    contents = await asyncio.to_thread(drift_monitor.read_queued_sample, filename)
+    if contents is None:
         raise HTTPException(status_code=404, detail="Sample image not found in active learning queue.")
-    return FileResponse(img_path)
+    media_type = "image/png" if filename.lower().endswith(".png") else "image/jpeg"
+    return Response(content=contents, media_type=media_type)
 
-@app.post("/active-learning/review", tags=["MLOps"])
+@app.post("/active-learning/review", dependencies=[Depends(require_admin)], tags=["MLOps"])
 async def review_active_learning_sample(req: ActiveLearningReviewRequest):
     """Submits human verification action ('approve', 'relabel', 'discard') for continuous retraining."""
-    result = drift_monitor.review_sample(req.filename, req.action, req.verified_class)
+    result = drift_monitor.review_sample(req.filename, req.action, req.verified_class, req.verified_bbox)
     if result.get("status") == "error":
         raise HTTPException(status_code=400, detail=result.get("message"))
     return result
@@ -155,23 +175,20 @@ async def get_canary_configuration():
     """Returns current A/B canary routing state, model variants, and traffic split percentage."""
     return canary_router.get_config()
 
-@app.post("/canary/config", response_model=CanaryConfig, tags=["Canary & Governance"])
+@app.post("/canary/config", response_model=CanaryConfig, dependencies=[Depends(require_admin)], tags=["Canary & Governance"])
 async def update_canary_configuration(update: CanaryConfigUpdate):
     """Dynamically updates canary percentage, toggles canary routing, or loads a new candidate model."""
-    return canary_router.update_config(
-        enabled=update.enabled,
-        canary_percentage=update.canary_percentage,
-        canary_path=update.canary_path,
-        champion_name=update.champion_name,
-        canary_name=update.canary_name
-    )
+    try:
+        return await asyncio.to_thread(canary_router.update_config, **update.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 @app.get("/canary/metrics", response_model=CanaryMetricsResponse, tags=["Canary & Governance"])
 async def get_canary_comparative_metrics():
     """Returns side-by-side comparative SLA analytics (latency, throughput, defect rate) between Champion and Canary."""
     return canary_router.get_comparative_metrics()
 
-@app.post("/canary/promote", response_model=CanaryActionResponse, tags=["Canary & Governance"])
+@app.post("/canary/promote", response_model=CanaryActionResponse, dependencies=[Depends(require_admin)], tags=["Canary & Governance"])
 async def promote_canary_challenger():
     """Promotes the challenger model to primary Champion with zero downtime. Resets canary traffic to 0%."""
     result = canary_router.promote_challenger()
@@ -183,7 +200,7 @@ async def promote_canary_challenger():
         config=result["config"]
     )
 
-@app.post("/canary/rollback", response_model=CanaryActionResponse, tags=["Canary & Governance"])
+@app.post("/canary/rollback", response_model=CanaryActionResponse, dependencies=[Depends(require_admin)], tags=["Canary & Governance"])
 async def rollback_canary_traffic():
     """Emergency kill-switch: Immediately redirects 100% of factory traffic to primary Champion."""
     result = canary_router.rollback()
@@ -199,18 +216,13 @@ async def get_curated_dataset_summary():
     """Returns summary and class breakdown of verified active learning defect samples ready for retraining."""
     return retraining_orchestrator.get_curated_summary()
 
-@app.post("/retrain/trigger", response_model=RetrainJobStatus, tags=["Continuous Retraining"])
+@app.post("/retrain/trigger", response_model=RetrainJobStatus, dependencies=[Depends(require_admin)], tags=["Continuous Retraining"])
 async def trigger_retraining(req: RetrainTriggerRequest):
     """Triggers an asynchronous background fine-tuning pipeline on the augmented curated dataset."""
-    job_id = retraining_orchestrator.trigger_retraining_job(
-        epochs=req.epochs,
-        batch_size=req.batch_size,
-        base_model=req.base_model,
-        auto_mount_canary=req.auto_mount_canary,
-        canary_split_percent=req.canary_split_percent,
-        sla_max_latency_ms=req.sla_max_latency_ms,
-        dry_run=req.dry_run
-    )
+    try:
+        job_id = retraining_orchestrator.trigger_retraining_job(**req.model_dump())
+    except RetrainingBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     status = retraining_orchestrator.get_job_status(job_id)
     return status
 
@@ -257,7 +269,7 @@ async def list_maintenance_work_orders():
 @app.get("/ledger/status", response_model=LedgerStatusResponse, tags=["Cryptographic Quality Ledger"])
 async def get_ledger_status():
     """Returns current blockchain ledger block height, genesis hash, and chain status."""
-    return ledger_engine.get_status()
+    return await asyncio.to_thread(ledger_engine.get_status)
 
 @app.get("/ledger/verify", response_model=LedgerVerifyResponse, tags=["Cryptographic Quality Ledger"])
 async def verify_ledger_integrity():
@@ -265,17 +277,22 @@ async def verify_ledger_integrity():
     Performs end-to-end cryptographic audit verifying all blocks, Merkle roots,
     and HMAC digital signatures against raw database inspection records.
     """
-    return ledger_engine.verify_chain()
+    return await asyncio.to_thread(ledger_engine.verify_chain)
 
-@app.post("/ledger/seal", response_model=LedgerBlock, tags=["Cryptographic Quality Ledger"])
+@app.post("/ledger/seal", response_model=LedgerBlock, dependencies=[Depends(require_admin)], tags=["Cryptographic Quality Ledger"])
 async def seal_batch_into_ledger(req: SealBatchRequest):
     """Cryptographically seals an inspection batch and its defect records into an immutable block."""
-    return ledger_engine.seal_batch(req)
+    try:
+        return await asyncio.to_thread(ledger_engine.seal_batch, req)
+    except BatchNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except LedgerIntegrityError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 @app.get("/ledger/blocks", response_model=LedgerBlockListResponse, tags=["Cryptographic Quality Ledger"])
 async def list_ledger_blocks():
     """Lists all cryptographically sealed blocks in the immutable chain."""
-    blocks = ledger_engine.list_blocks()
+    blocks = await asyncio.to_thread(ledger_engine.list_blocks)
     return LedgerBlockListResponse(total_blocks=len(blocks), blocks=blocks)
 
 # ── 3f. Coil Digital Twin 3D/2.5D Surface Topology & Shear-Cut ───────
@@ -376,7 +393,7 @@ async def get_quarantined_novel_crop(filename: str):
         raise HTTPException(status_code=404, detail="Novel flaw candidate image not found.")
     return FileResponse(str(target_path), media_type="image/jpeg")
 
-@app.post("/anomaly/classify-novel", tags=["Zero-Shot Anomaly Detection"])
+@app.post("/anomaly/classify-novel", dependencies=[Depends(require_admin)], tags=["Zero-Shot Anomaly Detection"])
 async def classify_and_promote_novel_flaw(req: NovelFlawClassifyRequest):
     """
     Promotes a quarantined novel defect into the curated dataset for automated continuous retraining,
@@ -426,13 +443,15 @@ async def inspect_multicam_array(
             img_bl = decode_upload(bl_bytes)
             img_br = decode_upload(br_bytes)
 
-    return multicam_engine.inspect_array(
+    return await asyncio.to_thread(
+        multicam_engine.inspect_array,
         img_left=img_l,
         img_right=img_r,
         img_bottom_left=img_bl,
         img_bottom_right=img_br,
         conf_threshold=conf,
-        render_annotated=render_annotated
+        render_annotated=render_annotated,
+        inference_engine=canary_router.get_champion(),
     )
 
 @app.get("/multicam/rig-config", response_model=CameraRigConfig, tags=["Multi-Camera Array"])
@@ -440,7 +459,7 @@ async def get_multicam_rig_config():
     """Retrieves current camera rig calibration, optical overlap geometry, and channel topology."""
     return multicam_engine.get_config()
 
-@app.post("/multicam/rig-config", response_model=CameraRigConfig, tags=["Multi-Camera Array"])
+@app.post("/multicam/rig-config", response_model=CameraRigConfig, dependencies=[Depends(require_admin)], tags=["Multi-Camera Array"])
 async def update_multicam_rig_config(update: CameraRigConfigUpdate):
     """Updates camera rig calibration parameters (overlap pixels, strip width, vertical offset, feathering)."""
     return multicam_engine.update_config(update)
@@ -490,11 +509,13 @@ async def inspect_thermal_multimodal(
                 else:
                     thermal_mat = img_th.astype(np.float32)
 
-    return thermal_engine.inspect_multimodal(
+    return await asyncio.to_thread(
+        thermal_engine.inspect_multimodal,
         img_bgr=img_bgr,
         thermal_matrix=thermal_mat,
         conf_threshold=conf,
-        render_annotated=render_annotated
+        render_annotated=render_annotated,
+        inference_engine=canary_router.get_champion(),
     )
 
 @app.get("/thermal/profile", response_model=ThermalProfileResponse, tags=["Thermal IR Fusion"])
@@ -510,7 +531,7 @@ async def get_thermal_status():
     """Returns real-time thermal sensor calibration, emissivity factor, and inspection throughput."""
     return thermal_engine.get_status()
 
-@app.post("/thermal/calibrate", response_model=ThermalCalibrationConfig, tags=["Thermal IR Fusion"])
+@app.post("/thermal/calibrate", response_model=ThermalCalibrationConfig, dependencies=[Depends(require_admin)], tags=["Thermal IR Fusion"])
 async def calibrate_thermal_sensor(update: ThermalCalibrationUpdate):
     """Updates steel emissivity, nominal target temperature, and thermal gradient alarm thresholds."""
     return thermal_engine.update_config(update)
@@ -526,7 +547,7 @@ async def get_in_transit_flaw_queue():
     """Returns the real-time FIFO tracking queue of flaws in flight along the downstream conveyor."""
     return actuator_sync_engine.get_queue()
 
-@app.post("/actuators/register-flaw", response_model=TrackedFlawItem, tags=["Actuator Synchronization"])
+@app.post("/actuators/register-flaw", response_model=TrackedFlawItem, dependencies=[Depends(require_admin)], tags=["Actuator Synchronization"])
 async def register_flaw_for_actuation(flaw: RegisterFlawRequest):
     """Registers a detected defect into the deterministic tracking queue for downstream actuator firing."""
     return actuator_sync_engine.register_flaw(
@@ -537,7 +558,7 @@ async def register_flaw_for_actuation(flaw: RegisterFlawRequest):
         target_stations=flaw.target_stations
     )
 
-@app.post("/actuators/encoder-tick", response_model=List[ActuatorTriggerEvent], tags=["Actuator Synchronization"])
+@app.post("/actuators/encoder-tick", response_model=List[ActuatorTriggerEvent], dependencies=[Depends(require_admin)], tags=["Actuator Synchronization"])
 async def advance_encoder_tick(tick: EncoderTickRequest):
     """
     Advances strip distance via encoder pulse count or delta meters, updates line velocity,
@@ -554,7 +575,7 @@ async def list_actuator_stations():
     """Returns all registered physical actuator stations (paint markers, scrap diverters, flying shears)."""
     return actuator_sync_engine.get_stations()
 
-@app.post("/actuators/stations/{station_id}", response_model=ActuatorStationConfig, tags=["Actuator Synchronization"])
+@app.post("/actuators/stations/{station_id}", response_model=ActuatorStationConfig, dependencies=[Depends(require_admin)], tags=["Actuator Synchronization"])
 async def update_actuator_station(station_id: str, update: ActuatorStationUpdate):
     """Configures physical downstream offset, valve response latency compensation, or activation state."""
     try:
@@ -568,7 +589,8 @@ async def simulate_actuator_transit(req: ActuatorSimulationRequest):
     Simulates a multi-meter continuous strip transit at high velocity with injected defect detections,
     demonstrating millisecond valve-lead compensated actuator triggers.
     """
-    return actuator_sync_engine.simulate_transit(
+    return await asyncio.to_thread(
+        actuator_sync_engine.simulate_transit,
         transit_distance_m=req.transit_distance_m,
         nominal_speed_mpm=req.nominal_speed_mpm,
         inject_flaw_count=req.inject_flaw_count
@@ -581,9 +603,10 @@ async def get_audit_defects(
     offset: int = Query(0, ge=0),
     defect_class: str = Query(None, description="Filter by defect class"),
     min_confidence: float = Query(0.0, ge=0.0, le=1.0),
-    station_id: str = Query(None, description="Filter by inspection station ID")
+    station_id: Optional[str] = Query(None, description="Filter by inspection station ID"),
+    batch_id: Optional[str] = Query(None, description="Filter by inspection batch ID"),
 ):
-    records, total = audit_db.query_defects(limit, offset, defect_class, min_confidence, station_id)
+    records, total = audit_db.query_defects(limit, offset, defect_class, min_confidence, station_id, batch_id=batch_id)
     return AuditQueryResponse(
         total=total,
         limit=limit,
@@ -593,54 +616,15 @@ async def get_audit_defects(
 
 @app.get("/audit/defects/{defect_id}/crop", tags=["Audit & QA"])
 async def get_defect_roi_crop(defect_id: int):
-    """
-    Extracts and returns a cropped high-resolution visual Region of Interest (ROI)
-    around the defect bounding box with contextual padding and label annotations.
-    """
-    defect = audit_db.get_defect_by_id(defect_id)
-    if not defect:
-        raise HTTPException(status_code=404, detail=f"Defect record #{defect_id} not found.")
-
-    bbox = defect["bbox"]
-    x1, y1, x2, y2 = bbox
-    cls_name = defect["defect_class"]
-    conf = defect["confidence"]
-
-    sample_img_path = Path("data/samples/sample_inclusion.jpg" if "inclusion" in cls_name else "data/samples/sample_scratches.jpg")
-    if sample_img_path.exists():
-        img = cv2.imread(str(sample_img_path))
-    else:
-        img = np.full((640, 640, 3), 160, dtype=np.uint8)
-
-    h, w = img.shape[:2]
-    x1_c = max(0, min(x1, w - 10))
-    y1_c = max(0, min(y1, h - 10))
-    x2_c = min(w, max(x1_c + 20, x2))
-    y2_c = min(h, max(y1_c + 20, y2))
-
-    pad = 25
-    crop_x1 = max(0, x1_c - pad)
-    crop_y1 = max(0, y1_c - pad)
-    crop_x2 = min(w, x2_c + pad)
-    crop_y2 = min(h, y2_c + pad)
-
-    crop = img[crop_y1:crop_y2, crop_x1:crop_x2].copy()
-
-    bx1 = x1_c - crop_x1
-    by1 = y1_c - crop_y1
-    bx2 = x2_c - crop_x1
-    by2 = y2_c - crop_y1
-    cv2.rectangle(crop, (bx1, by1), (bx2, by2), (0, 0, 230), 2)
-
-    label_str = f"{cls_name.upper()} {conf*100:.1f}%"
-    cv2.putText(crop, label_str, (bx1, max(14, by1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 1, cv2.LINE_AA)
-
-    _, encoded = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
-    return Response(content=encoded.tobytes(), media_type="image/jpeg")
+    """Return the stored image evidence for this defect."""
+    crop = await asyncio.to_thread(audit_db.get_defect_crop, defect_id)
+    if crop is None:
+        raise HTTPException(status_code=404, detail="Image evidence is unavailable for this defect.")
+    return Response(content=crop, media_type="image/jpeg")
 
 @app.get("/audit/stats/summary", response_model=DefectStatsSummary, tags=["Audit & QA"])
-async def get_audit_stats_summary():
-    return audit_db.get_summary_stats()
+async def get_audit_stats_summary(batch_id: Optional[str] = None, station_id: Optional[str] = None):
+    return await asyncio.to_thread(audit_db.get_summary_stats, batch_id=batch_id, station_id=station_id)
 
 @app.get("/audit/stations", tags=["Audit & QA"])
 async def get_station_statistics():
@@ -662,10 +646,11 @@ async def export_audit_records():
     )
 
 @app.get("/audit/certificate", response_class=HTMLResponse, tags=["Audit & QA"])
-async def generate_quality_certificate(batch_id: str = Query("BATCH-2026-NEU-01")):
-    """Generates a printable ISO-standard metallurgical quality inspection compliance certificate."""
-    stats = audit_db.get_summary_stats()
-    html_content = certificate_generator.generate_html_certificate(stats, batch_id=batch_id)
+async def generate_quality_certificate(batch_id: str = Query("BATCH-2026-NEU-01", min_length=1, max_length=128),
+                                       station_id: Optional[str] = Query(None, min_length=1, max_length=128)):
+    """Generate a printable quality report using only the requested batch and station."""
+    stats, seal = await asyncio.to_thread(ledger_engine.get_certificate_report, batch_id, station_id)
+    html_content = certificate_generator.generate_html_certificate(stats, batch_id=batch_id, station_id=station_id, seal=seal)
     return HTMLResponse(content=html_content)
 
 # ── 5. AI Explainability Heatmap ────────────────────────────────────────────
@@ -679,9 +664,8 @@ async def explain_defect_image(
     if frame is None:
         raise HTTPException(status_code=400, detail="Could not decode image.")
 
-    _, detections, inference_ms = await asyncio.to_thread(
-        engine.run_inference, frame, conf, False
-    )
+    champion = canary_router.get_champion()
+    _, detections, inference_ms = await asyncio.to_thread(champion.run_inference, frame, conf, False)
 
     _, heatmap_b64 = await asyncio.to_thread(
         explainability_engine.generate_saliency_heatmap, frame, detections
@@ -698,16 +682,26 @@ async def explain_defect_image(
         defect_coverage_percent=severity_info["defect_coverage_percent"],
         action_recommendation=severity_info["action_recommendation"],
         inference_ms=inference_ms,
-        annotated_image=heatmap_b64
+        annotated_image=heatmap_b64,
+        model_sha256=champion.model_sha256,
     )
 
 # ── 6. REST Single Image Inference ──────────────────────────────────────────
+def record_inspection(frame, detections, inference_ms, source, station_id, batch_id,
+                      model_variant, model_sha256):
+    audit_db.log_inspection(len(detections), detections, inference_ms, source=source,
+                            station_id=station_id, model_variant=model_variant, batch_id=batch_id,
+                            frame=frame, model_sha256=model_sha256)
+    metrics_collector.record_inference(inference_ms, detections, model_variant=model_variant)
+    drift_monitor.analyze_predictions(frame, detections)
+
 @app.post("/predict", response_model=PredictResponse, tags=["Inference"])
 async def predict_image(
     file: UploadFile = File(..., description="Steel surface image file (JPEG/PNG)"),
     conf: float = Query(CONFIDENCE_THRESHOLD, ge=0.05, le=1.0, description="Confidence threshold"),
     return_annotated: bool = Query(True, description="Include base64 annotated image"),
-    station_id: str = Query("STATION_01", description="Inspection station identifier"),
+    station_id: str = Query("STATION_01", min_length=1, max_length=128, description="Inspection station identifier"),
+    batch_id: Optional[str] = Query(None, min_length=1, max_length=128, description="Production coil or inspection batch"),
     x_factoryeye_model: Optional[str] = Header(None, alias="X-FactoryEye-Model", description="Force model variant: champion or canary")
 ):
     if file.content_type and not file.content_type.startswith("image/"):
@@ -721,16 +715,15 @@ async def predict_image(
     if frame is None:
         raise HTTPException(status_code=400, detail="Could not decode image. Corrupted file.")
 
-    annotated, detections, inference_ms, model_variant, model_name = await asyncio.to_thread(
+    annotated, detections, inference_ms, model_variant, model_name, model_sha256 = await asyncio.to_thread(
         canary_router.route_inference, frame, conf, return_annotated, x_factoryeye_model
     )
 
     defect_count = len(detections)
     severity_info = severity_engine.evaluate_severity(frame.shape, detections)
 
-    metrics_collector.record_inference(inference_ms, detections, model_variant=model_variant)
-    drift_monitor.analyze_predictions(frame, detections)
-    audit_db.log_inspection(defect_count, detections, inference_ms, source=f"Image: {file.filename}", station_id=station_id, model_variant=model_variant)
+    await asyncio.to_thread(record_inspection, frame, detections, inference_ms, f"Image: {file.filename}",
+                            station_id, batch_id, model_variant, model_sha256)
 
     if defect_count > 0:
         asyncio.create_task(alert_manager.send_defect_alert(
@@ -757,7 +750,8 @@ async def predict_image(
         inference_ms=inference_ms,
         annotated_image=annotated_b64,
         model_variant=model_variant,
-        model_name=model_name
+        model_name=model_name,
+        model_sha256=model_sha256,
     )
 
 # ── 7. REST Video Clip Inspection ───────────────────────────────────────────
@@ -765,15 +759,20 @@ async def predict_image(
 async def predict_video(
     file: UploadFile = File(..., description="Video clip (MP4, AVI, MOV)"),
     frame_stride: int = Query(5, ge=1, le=30, description="Sample every N-th frame"),
-    conf: float = Query(CONFIDENCE_THRESHOLD, ge=0.05, le=1.0, description="Confidence threshold")
+    conf: float = Query(CONFIDENCE_THRESHOLD, ge=0.05, le=1.0, description="Confidence threshold"),
+    station_id: str = Query("VIDEO_LINE_01", min_length=1, max_length=128),
+    batch_id: Optional[str] = Query(None, min_length=1, max_length=128),
 ):
+    champion = canary_router.get_champion()
+    if not champion.model_loaded:
+        raise ModelUnavailableError("Inspection model is unavailable")
     suffix = Path(file.filename or "video.mp4").suffix
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         tmp.write(await file.read())
         tmp_path = tmp.name
 
+    cap = cv2.VideoCapture(tmp_path)
     try:
-        cap = cv2.VideoCapture(tmp_path)
         if not cap.isOpened():
             raise HTTPException(status_code=400, detail="Could not open video file.")
 
@@ -785,19 +784,18 @@ async def predict_video(
         t0 = asyncio.get_event_loop().time()
 
         while True:
-            ret, frame = cap.read()
+            ret, frame = await asyncio.to_thread(cap.read)
             if not ret:
                 break
 
             if frame_idx % frame_stride == 0:
-                _, detections, inf_ms = await asyncio.to_thread(engine.run_inference, frame, conf, False)
+                _, detections, inf_ms = await asyncio.to_thread(champion.run_inference, frame, conf, False)
                 processed_count += 1
                 if len(detections) > 0:
                     defect_frames_count += 1
 
-                metrics_collector.record_inference(inf_ms, detections)
-                drift_monitor.analyze_predictions(frame, detections)
-                audit_db.log_inspection(len(detections), detections, inf_ms, source="Video Clip", station_id="VIDEO_LINE_01")
+                await asyncio.to_thread(record_inspection, frame, detections, inf_ms, "Video Clip",
+                                        station_id, batch_id, "champion", champion.model_sha256)
 
                 frame_results.append(VideoFrameResult(
                     frame=frame_idx,
@@ -808,9 +806,10 @@ async def predict_video(
 
             frame_idx += 1
 
-        cap.release()
+        if not processed_count:
+            raise HTTPException(status_code=400, detail="Video contains no readable frames.")
         total_time_ms = round((asyncio.get_event_loop().time() - t0) * 1000, 2)
-        defect_rate = round(defect_frames_count / processed_count, 4) if processed_count > 0 else 0.0
+        defect_rate = round(defect_frames_count / processed_count, 4)
 
         return VideoPredictResponse(
             total_frames_processed=processed_count,
@@ -820,17 +819,22 @@ async def predict_video(
             frame_results=frame_results
         )
     finally:
+        cap.release()
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
 # ── 8. Live WebSocket Camera Streaming ──────────────────────────────────────
 @app.websocket("/ws/stream")
-async def websocket_video_stream(websocket: WebSocket):
+async def websocket_video_stream(websocket: WebSocket,
+                                 station_id: str = Query("CAMERA_01", min_length=1, max_length=128),
+                                 batch_id: Optional[str] = Query(None, min_length=1, max_length=128)):
     await websocket.accept()
     metrics_collector.stream_connected()
     logger.info("WebSocket camera client connected.")
 
     try:
+        if not canary_router.get_champion().model_loaded:
+            raise ModelUnavailableError("Inspection model is unavailable")
         while True:
             data = await websocket.receive_text()
             frame = engine.decode_base64_frame(data)
@@ -838,16 +842,15 @@ async def websocket_video_stream(websocket: WebSocket):
             if frame is None:
                 continue
 
-            annotated, detections, inf_ms, model_variant, model_name = await asyncio.to_thread(
+            annotated, detections, inf_ms, model_variant, model_name, model_sha256 = await asyncio.to_thread(
                 canary_router.route_inference, frame, CONFIDENCE_THRESHOLD, True
             )
 
             metrics_collector.record_frame_streamed()
-            metrics_collector.record_inference(inf_ms, detections, model_variant=model_variant)
-            drift_monitor.analyze_predictions(frame, detections)
+            await asyncio.to_thread(record_inspection, frame, detections, inf_ms, "Live Stream",
+                                    station_id, batch_id, model_variant, model_sha256)
 
             if len(detections) > 0:
-                audit_db.log_inspection(len(detections), detections, inf_ms, source="Live Stream", station_id="CAMERA_01", model_variant=model_variant)
                 mqtt_publisher.publish_defect_event(
                     defect_count=len(detections),
                     detections=[d.model_dump() for d in detections],
@@ -861,15 +864,19 @@ async def websocket_video_stream(websocket: WebSocket):
                 "defect_detected": len(detections) > 0,
                 "inference_ms": inf_ms,
                 "model_variant": model_variant,
-                "model_name": model_name
+                "model_name": model_name,
+                "model_sha256": model_sha256,
             })
 
     except WebSocketDisconnect:
-        metrics_collector.stream_disconnected()
         logger.info("WebSocket camera client disconnected.")
-    except Exception as e:
+    except ModelUnavailableError as exc:
+        await websocket.close(code=1013, reason=str(exc))
+    except Exception:
+        logger.exception("WebSocket inspection failed")
+        await websocket.close(code=1011, reason="Inspection failed")
+    finally:
         metrics_collector.stream_disconnected()
-        logger.error(f"WebSocket error: {e}")
 
 # ── 9. Operator Web Frontend Static Mount ───────────────────────────────────
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"

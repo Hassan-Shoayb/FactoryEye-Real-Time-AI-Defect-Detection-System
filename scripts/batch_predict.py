@@ -4,21 +4,27 @@ FactoryEye — High-Throughput Offline Batch Prediction CLI
 Processes folders of inspection images/videos, exports JSON metrics and annotated frames.
 """
 import argparse
+import sys
 import time
 import json
 from pathlib import Path
 import cv2
-from ultralytics import YOLO
 
-def run_batch_inference(input_dir: str, output_dir: str, weights: str, conf: float = 0.40):
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from api.config import CONFIDENCE_THRESHOLD, MODEL_PATH
+from api.inference import ModelUnavailableError, YOLOInferenceEngine, engine
+
+def run_batch_inference(input_dir: str, output_dir: str, weights: str, conf: float = CONFIDENCE_THRESHOLD):
     in_path = Path(input_dir)
     out_path = Path(output_dir)
+    weights_path = Path(weights)
+    model = engine if weights_path.resolve() == Path(MODEL_PATH).resolve() else YOLOInferenceEngine(str(weights_path))
+    if not model.model_loaded:
+        raise ModelUnavailableError(f"Inspection checkpoint is unavailable: {weights_path}")
     annotated_dir = out_path / "annotated"
     annotated_dir.mkdir(parents=True, exist_ok=True)
-
-    weights_path = Path(weights)
-    if not weights_path.exists():
-        weights_path = Path("yolov8n.pt")
 
     print("═" * 65)
     print("         FACTORYEYE OFFLINE BATCH INFERENCE PROCESSOR             ")
@@ -29,7 +35,6 @@ def run_batch_inference(input_dir: str, output_dir: str, weights: str, conf: flo
     print(f" • Confidence Gate:   {conf}")
     print("═" * 65)
 
-    model = YOLO(str(weights_path))
     image_extensions = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
     image_files = [p for p in in_path.rglob("*") if p.suffix.lower() in image_extensions]
 
@@ -43,6 +48,7 @@ def run_batch_inference(input_dir: str, output_dir: str, weights: str, conf: flo
         "defective_images": 0,
         "clean_images": 0,
         "total_defects": 0,
+        "model_sha256": model.model_sha256,
         "total_inference_ms": 0.0,
         "results": []
     }
@@ -55,18 +61,9 @@ def run_batch_inference(input_dir: str, output_dir: str, weights: str, conf: flo
         if frame is None:
             continue
 
-        t_inf_start = time.perf_counter()
-        results = model.predict(frame, conf=conf, verbose=False)[0]
-        inf_ms = round((time.perf_counter() - t_inf_start) * 1000, 2)
+        annotated_frame, boxes, inf_ms = model.run_inference(frame, conf)
         summary["total_inference_ms"] += inf_ms
-
-        detections = []
-        for box in results.boxes:
-            x1, y1, x2, y2 = map(int, box.xyxy[0])
-            c = float(box.conf[0])
-            cls_id = int(box.cls[0])
-            label = model.names.get(cls_id, f"defect_{cls_id}")
-            detections.append({"label": label, "confidence": round(c, 4), "bbox": [x1, y1, x2, y2]})
+        detections = [box.model_dump() for box in boxes]
 
         defect_count = len(detections)
         summary["total_defects"] += defect_count
@@ -76,7 +73,6 @@ def run_batch_inference(input_dir: str, output_dir: str, weights: str, conf: flo
             summary["clean_images"] += 1
 
         # Save annotated image
-        annotated_frame = results.plot()
         out_img_path = annotated_dir / f"annotated_{img_path.name}"
         cv2.imwrite(str(out_img_path), annotated_frame)
 
@@ -113,8 +109,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--input-dir", default="data/samples", help="Input directory")
     parser.add_argument("--output-dir", default="data/batch_results", help="Output directory")
-    parser.add_argument("--weights", default="training/runs/train/weights/best.pt", help="Weights path")
-    parser.add_argument("--conf", type=float, default=0.35, help="Confidence threshold")
+    parser.add_argument("--weights", default=MODEL_PATH, help="Weights path")
+    parser.add_argument("--conf", type=float, default=CONFIDENCE_THRESHOLD, help="Confidence threshold")
     args = parser.parse_args()
 
-    run_batch_inference(args.input_dir, args.output_dir, args.weights, args.conf)
+    try:
+        run_batch_inference(args.input_dir, args.output_dir, args.weights, args.conf)
+    except ModelUnavailableError as exc:
+        parser.exit(1, f"{exc}\n")

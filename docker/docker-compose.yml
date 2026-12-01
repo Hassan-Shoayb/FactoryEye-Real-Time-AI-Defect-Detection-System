@@ -9,7 +9,10 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - MODEL_PATH=training/runs/train/weights/best.pt
+      - MODEL_PATH=${MODEL_PATH:-training/runs/train/weights/best.pt}
+      - MODEL_SHA256
+      - FACTORYEYE_ADMIN_TOKEN
+      - FACTORYEYE_LEDGER_SECRET
       - CONFIDENCE_THRESHOLD=0.50
       - DEVICE=cpu
       - MLFLOW_TRACKING_URI=http://mlflow:5000
@@ -17,6 +20,12 @@ services:
       - ../training/runs:/app/training/runs
       - ../data:/app/data
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://localhost:8000/ready', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     depends_on:
       - mlflow
 

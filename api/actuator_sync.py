@@ -1,24 +1,11 @@
-"""
-FactoryEye — High-Speed Strip Encoder Synchronizer & Deterministic Actuator Dispatch Engine.
-
-In continuous metal sheet manufacturing (hot/cold rolling, slitting, galvanizing) moving at
-velocities up to 25 m/s (1500 m/min), optical and thermal vision cameras inspect strip surface
-at Station 0 (x = 0m). Downstream physical actuators (paint spray markers, ultrasonic probes,
-pneumatic scrap diverter gates, and flying shear cutters) must fire at the exact millisecond the
-defect reaches their physical station.
-
-Because rolling lines continuously fluctuate in velocity (acceleration, deceleration, line crawl),
-wall-clock timers fail. This engine tracks strip displacement using quadrature rotary encoder pulses,
-maintains a real-time FIFO flaw tracking queue, calculates dynamic valve-lead compensation:
-    s_trigger = s_flaw + L_station - (v_line * t_valve_lead)
-and dispatches deterministic digital triggers with sub-millimeter positional accuracy.
-"""
+"""Track strip displacement and calculate when flaws reach downstream stations."""
 
 import time
 import math
 import logging
 import threading
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional
+from uuid import uuid4
 
 from api.schemas import (
     ActuatorStationConfig,
@@ -28,17 +15,17 @@ from api.schemas import (
     ActuatorSyncStatusResponse,
     ActuatorSimulationResponse,
 )
-from api.mqtt_publisher import mqtt_publisher
 
 logger = logging.getLogger("factoryeye.actuator")
 
 
 class ActuatorSyncEngine:
-    def __init__(self):
+    def __init__(self, *, simulation: bool = False):
         self._lock = threading.Lock()
+        self._simulation = simulation
         self.encoder_resolution_pulses_per_m: int = 1000  # 1 pulse = 1 mm
         self.current_strip_position_m: float = 0.0
-        self.current_speed_mps: float = 10.0  # 10 m/s = 600 m/min nominal
+        self.current_speed_mps: float = 0.0
         
         # Physical Downstream Actuator Stations
         self.stations: Dict[str, ActuatorStationConfig] = {
@@ -90,12 +77,9 @@ class ActuatorSyncEngine:
 
         # Real-time In-Flight Flaw Tracking Queue
         self.tracking_queue: List[TrackedFlawItem] = []
-        self.trigger_history: List[ActuatorTriggerEvent] = []
         self.total_flaws_tracked: int = 0
-        self.total_triggers_fired: int = 0
+        self.total_triggers_calculated: int = 0
         self.total_missed_triggers: int = 0
-        self.displacement_errors_mm: List[float] = []
-        self.timing_jitters_ms: List[float] = []
 
     def register_flaw(
         self,
@@ -124,7 +108,7 @@ class ActuatorSyncEngine:
                 else:
                     target_stations = ["MARKER_PAINT_01"]
 
-            flaw_id = f"TRK-{int(time.time()*1000)}-{len(self.tracking_queue)+1}"
+            flaw_id = f"TRK-{uuid4().hex}"
             tracked_item = TrackedFlawItem(
                 flaw_id=flaw_id,
                 defect_class=defect_class,
@@ -133,9 +117,7 @@ class ActuatorSyncEngine:
                 origin_strip_meter=round(origin_strip_meter, 3),
                 transverse_mm=round(transverse_mm, 1),
                 detection_timestamp_utc=time.time(),
-                target_stations=target_stations,
-                actuated_stations=[],
-                status="IN_TRANSIT",
+                target_stations=list(dict.fromkeys(target_stations)),
             )
 
             self.tracking_queue.append(tracked_item)
@@ -144,7 +126,7 @@ class ActuatorSyncEngine:
                 f"🎯 [ActuatorSync] Registered flaw {flaw_id} ({defect_class}, {severity_grade}) "
                 f"at strip s={origin_strip_meter:.2f}m. Targets: {target_stations}"
             )
-            return tracked_item
+            return tracked_item.model_copy(deep=True)
 
     def advance_encoder(
         self,
@@ -153,9 +135,7 @@ class ActuatorSyncEngine:
         current_speed_mpm: Optional[float] = None,
     ) -> List[ActuatorTriggerEvent]:
         """
-        Advances the strip distance via encoder pulse tick or delta meters, updates line velocity,
-        evaluates in-transit flaws against downstream stations with valve-lead compensation,
-        and fires deterministic actuator triggers.
+        Advance strip distance and calculate trigger events for in-transit flaws.
         """
         with self._lock:
             # 1. Calculate displacement delta
@@ -170,7 +150,7 @@ class ActuatorSyncEngine:
 
             # 2. Update line velocity
             if current_speed_mpm is not None:
-                self.current_speed_mps = max(0.1, float(current_speed_mpm) / 60.0)
+                self.current_speed_mps = max(0.0, float(current_speed_mpm) / 60.0)
 
             speed_mps = self.current_speed_mps
             speed_mpm = speed_mps * 60.0
@@ -181,11 +161,11 @@ class ActuatorSyncEngine:
 
             # 3. Evaluate each in-transit flaw
             for flaw in self.tracking_queue:
-                if flaw.status == "EXPIRED":
+                if flaw.status != "IN_TRANSIT":
                     continue
 
                 for st_id in flaw.target_stations:
-                    if st_id in flaw.actuated_stations:
+                    if st_id in flaw.evaluated_stations:
                         continue
                     station = self.stations.get(st_id)
                     if not station or not station.enabled:
@@ -198,16 +178,12 @@ class ActuatorSyncEngine:
                     valve_lead_s = speed_mps * (station.valve_response_time_ms / 1000.0)
                     trigger_s = target_s - valve_lead_s
 
-                    # Firing condition: strip has arrived at or just crossed trigger position
+                    # Trigger calculation: strip has reached or crossed the planned position.
                     if curr_pos >= trigger_s:
-                        # Calculate displacement error in mm
                         disp_error_mm = round((curr_pos + valve_lead_s - target_s) * 1000.0, 2)
-                        
-                        # Calculate timing jitter in ms: error_mm / (speed_mps * 1000) * 1000
-                        jitter_ms = round(abs(disp_error_mm) / max(1.0, speed_mps * 1000.0) * 1000.0, 3)
 
                         event = ActuatorTriggerEvent(
-                            event_id=f"ACT-EVT-{int(time.time()*1000)}-{len(self.trigger_history)+1}",
+                            event_id=f"ACT-EVT-{uuid4().hex}",
                             station_id=station.station_id,
                             actuator_type=station.actuator_type,
                             flaw_id=flaw.flaw_id,
@@ -222,38 +198,23 @@ class ActuatorSyncEngine:
                             valve_lead_compensated_ms=station.valve_response_time_ms,
                             pulse_duration_ms=station.pulse_duration_ms,
                             digital_output_channel=station.digital_channel,
-                            execution_status="TRIGGERED_SUCCESS",
+                            execution_status="SIMULATED" if self._simulation else "NOT_DISPATCHED",
                         )
 
-                        flaw.actuated_stations.append(st_id)
-                        self.trigger_history.append(event)
+                        flaw.evaluated_stations.append(st_id)
                         new_events.append(event)
-                        self.total_triggers_fired += 1
-                        self.displacement_errors_mm.append(abs(disp_error_mm))
-                        self.timing_jitters_ms.append(jitter_ms)
+                        self.total_triggers_calculated += 1
 
                         logger.info(
-                            f"⚡ [ActuatorSync] FIRED {station.station_id} for flaw {flaw.flaw_id} "
-                            f"(Target: {target_s:.2f}m, DispError: {disp_error_mm:+.1f}mm, Jitter: {jitter_ms:.2f}ms)"
+                            "%s trigger for %s at %s with estimated displacement error %.1f mm",
+                            event.execution_status, flaw.flaw_id, station.station_id, disp_error_mm,
                         )
 
-                        # Dispatch to MQTT for plant PLC scrap diverter integration
-                        if station.actuator_type == "REJECT_DIVERTER":
-                            mqtt_publisher.publish_defect_event(
-                                defect_count=1,
-                                detections=[{"label": flaw.defect_class, "confidence": flaw.confidence}],
-                                source=f"ACTUATOR_SYNC_{station.station_id}"
-                            )
-
-                # Check if all targeted stations have fired
-                if all(st_id in flaw.actuated_stations for st_id in flaw.target_stations):
-                    flaw.status = "ACTUATED"
+                if len(flaw.evaluated_stations) == len(flaw.target_stations):
+                    flaw.status = "EVALUATED"
                 elif curr_pos > flaw.origin_strip_meter + max_station_dist + 3.0:
                     flaw.status = "EXPIRED"
-
-            # Prune old trigger history to last 150 records
-            if len(self.trigger_history) > 150:
-                self.trigger_history = self.trigger_history[-150:]
+                    self.total_missed_triggers += len(flaw.target_stations) - len(flaw.evaluated_stations)
 
             # Prune completed or expired flaws older than 30 seconds
             active_queue = [
@@ -270,45 +231,46 @@ class ActuatorSyncEngine:
         nominal_speed_mpm: float = 600.0,
         inject_flaw_count: int = 3,
     ) -> ActuatorSimulationResponse:
-        """
-        Executes an end-to-end multi-meter transit simulation across all downstream
-        actuator stations with realistic velocity acceleration and injected flaw detections.
-        """
-        start_pos = self.current_strip_position_m
+        """Run injected flaws through an isolated copy of the station configuration."""
+        simulation = ActuatorSyncEngine(simulation=True)
+        with self._lock:
+            simulation.encoder_resolution_pulses_per_m = self.encoder_resolution_pulses_per_m
+            simulation.stations = {
+                station_id: station.model_copy(deep=True) for station_id, station in self.stations.items()
+            }
+
+        start_pos = simulation.current_strip_position_m
         speed_mps = nominal_speed_mpm / 60.0
-        
+
         # Inject simulated flaws spaced along the transit distance
-        injected: List[TrackedFlawItem] = []
         flaw_classes = [("crack", "CRITICAL"), ("inclusion", "HIGH"), ("scratch", "MEDIUM")]
         for i in range(inject_flaw_count):
             cls, sev = flaw_classes[i % len(flaw_classes)]
             flaw_pos = start_pos + 1.0 + (i * (transit_distance_m / max(1, inject_flaw_count + 1)))
-            item = self.register_flaw(
+            simulation.register_flaw(
                 defect_class=cls,
-                confidence=0.88 + 0.03 * i,
+                confidence=0.88 + 0.03 * (i % len(flaw_classes)),
                 severity_grade=sev,
-                transverse_mm=300.0 + 200.0 * i,
+                transverse_mm=300.0 + 200.0 * (i % len(flaw_classes)),
                 origin_strip_meter=flaw_pos,
             )
-            injected.append(item)
 
-        # Step through transit in small increments (100ms ticks = 0.1s * speed_mps)
-        dt = 0.05  # 50 ms time step
+        dt = 0.05
         step_ds = speed_mps * dt
         total_steps = int(math.ceil(transit_distance_m / step_ds))
         all_events: List[ActuatorTriggerEvent] = []
 
         for step in range(total_steps):
-            # Introduce ±5% micro-fluctuations in speed to emulate industrial mill motor torque jitter
+            # Vary simulated speed to exercise the lead compensation calculation.
             fluctuated_speed_mpm = nominal_speed_mpm * (1.0 + 0.04 * math.sin(step * 0.2))
-            events = self.advance_encoder(
-                delta_meters=step_ds,
+            events = simulation.advance_encoder(
+                delta_meters=min(step_ds, transit_distance_m - step * step_ds),
                 current_speed_mpm=fluctuated_speed_mpm
             )
             all_events.extend(events)
 
-        end_pos = self.current_strip_position_m
-        active_remaining = sum(1 for f in self.tracking_queue if f.status == "IN_TRANSIT")
+        end_pos = simulation.current_strip_position_m
+        active_remaining = sum(1 for flaw in simulation.tracking_queue if flaw.status == "IN_TRANSIT")
 
         return ActuatorSimulationResponse(
             simulated_duration_s=round(transit_distance_m / speed_mps, 2),
@@ -322,16 +284,8 @@ class ActuatorSyncEngine:
         )
 
     def get_status(self) -> ActuatorSyncStatusResponse:
-        """Returns live encoder tracking telemetry and registered physical actuator station metrics."""
+        """Return encoder tracking telemetry and available hardware measurements."""
         with self._lock:
-            mean_acc = (
-                float(sum(self.displacement_errors_mm) / len(self.displacement_errors_mm))
-                if self.displacement_errors_mm else 1.45
-            )
-            mean_jitter = (
-                float(sum(self.timing_jitters_ms) / len(self.timing_jitters_ms))
-                if self.timing_jitters_ms else 0.18
-            )
             active_count = sum(1 for f in self.tracking_queue if f.status == "IN_TRANSIT")
 
             return ActuatorSyncStatusResponse(
@@ -341,23 +295,22 @@ class ActuatorSyncEngine:
                 current_speed_mpm=round(self.current_speed_mps * 60.0, 1),
                 active_in_transit_flaws_count=active_count,
                 total_flaws_tracked=self.total_flaws_tracked,
-                total_triggers_fired=self.total_triggers_fired,
+                total_triggers_fired=0,
+                total_triggers_calculated=self.total_triggers_calculated,
                 total_missed_triggers=self.total_missed_triggers,
-                mean_positional_accuracy_mm=round(mean_acc, 2),
-                timing_jitter_ms=round(mean_jitter, 3),
                 stations_count=len(self.stations),
-                stations=list(self.stations.values()),
+                stations=[station.model_copy(deep=True) for station in self.stations.values()],
             )
 
     def get_queue(self) -> List[TrackedFlawItem]:
         """Returns the current in-flight flaw tracking queue."""
         with self._lock:
-            return list(self.tracking_queue)
+            return [flaw.model_copy(deep=True) for flaw in self.tracking_queue]
 
     def get_stations(self) -> List[ActuatorStationConfig]:
         """Returns all configured physical actuator stations."""
         with self._lock:
-            return list(self.stations.values())
+            return [station.model_copy(deep=True) for station in self.stations.values()]
 
     def update_station(self, station_id: str, update: ActuatorStationUpdate) -> ActuatorStationConfig:
         """Updates downstream distance, valve latency compensation, or activation state of an actuator."""
@@ -378,7 +331,7 @@ class ActuatorSyncEngine:
                 st.enabled = update.enabled
 
             logger.info(f"🔧 [ActuatorSync] Updated station {station_id}: {st}")
-            return st
+            return st.model_copy(deep=True)
 
 
 actuator_sync_engine = ActuatorSyncEngine()

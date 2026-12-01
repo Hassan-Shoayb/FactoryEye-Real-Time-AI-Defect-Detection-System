@@ -26,7 +26,7 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` (
 ## 1. System Health & Core Inference
 
 ### `GET /health`
-Liveness and readiness check. Returns model status, active backend, and version.
+Process liveness. Returns the active checkpoint, backend, and version when available.
 
 ```bash
 curl http://localhost:8000/health
@@ -41,6 +41,10 @@ curl http://localhost:8000/health
   "version": "1.0.0"
 }
 ```
+
+### `GET /ready`
+
+Returns `200` when an approved-format checkpoint is loaded and warmed up, and `503` when inspection is unavailable. Inspect the `model_sha256` field to identify the active checkpoint.
 
 ---
 
@@ -57,13 +61,14 @@ curl http://localhost:8000/system/info
 Upload a single image. Runs object detection, severity assessment, and returns bounding boxes, defect classifications, confidence scores, and optional Base64 annotated image.
 
 ```bash
-curl -X POST "http://localhost:8000/predict?conf=0.35&render_annotated=true" \
-  -F "file=@data/samples/sample_surface.jpg"
+curl -X POST "http://localhost:8000/predict?return_annotated=true&batch_id=COIL-17" \
+  -F "file=@data/samples/sample_scratches.jpg"
 ```
 
 **Query Parameters:**
-- `conf` (float, default `0.35`): Confidence threshold.
-- `render_annotated` (bool, default `true`): Include Base64 JPEG with drawn bounding boxes.
+- `conf` uses the configured `CONFIDENCE_THRESHOLD` by default.
+- `return_annotated` includes the base64 JPEG with bounding boxes and defaults to `true`.
+- `batch_id` and `station_id` associate the inspection with its QA reporting scope.
 
 **Response (200 OK):**
 ```json
@@ -138,8 +143,9 @@ Submits human triage decision (`approve`, `relabel`, `discard`). Approved and re
 
 ```bash
 curl -X POST http://localhost:8000/active-learning/review \
+  -H "Authorization: Bearer $FACTORYEYE_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"filename": "sample_1788814279327_conf_48.jpg", "action": "approve", "verified_class": "scratches"}'
+  -d '{"filename": "sample_1788814279327_conf_48.jpg", "action": "approve", "verified_class": "scratches", "verified_bbox": [12, 28, 144, 51]}'
 ```
 
 ---
@@ -153,10 +159,11 @@ Inspects or dynamically updates live A/B canary routing split percentages and ca
 # Get config
 curl http://localhost:8000/canary/config
 
-# Update split: route 30% traffic to candidate weights
+# Adjust traffic for a candidate that passed the retraining gate
 curl -X POST http://localhost:8000/canary/config \
+  -H "Authorization: Bearer $FACTORYEYE_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"enabled": true, "canary_percentage": 30.0, "canary_path": "training/runs/train/weights/best.pt"}'
+  -d '{"enabled": true, "canary_percentage": 30.0}'
 ```
 
 ---
@@ -171,6 +178,7 @@ curl http://localhost:8000/canary/metrics
 ---
 
 ### `POST /canary/rollback` & `POST /canary/promote`
+Both require the administrator bearer token. Promotion requires a candidate with a passing retraining gate.
 - `POST /canary/rollback`: Emergency kill-switch. Instantly redirects 100% of factory traffic to primary Champion.
 - `POST /canary/promote`: Zero-downtime model promotion. Promotes candidate model as new Champion and resets canary traffic to 0%.
 
@@ -192,6 +200,7 @@ Asynchronously launches background continuous retraining with automatic SLA gati
 
 ```bash
 curl -X POST http://localhost:8000/retrain/trigger \
+  -H "Authorization: Bearer $FACTORYEYE_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "epochs": 20,
@@ -207,7 +216,7 @@ curl -X POST http://localhost:8000/retrain/trigger \
 
 ### `GET /retrain/status/{job_id}` & `GET /retrain/jobs`
 - `GET /retrain/status/{job_id}`: Real-time progress reporting, streaming logs, SLA verification status, and canary deployment state.
-- `GET /retrain/jobs`: Returns chronological audit history of all retraining runs executed on the cluster.
+- `GET /retrain/jobs` lists jobs for the current process. Measured gate reports persist in the retraining runs directory.
 
 ---
 
@@ -240,8 +249,8 @@ curl "http://localhost:8000/rca/spatial-map?limit=100"
 ## 6. Cryptographic Quality Audit Ledger
 
 ### `GET /ledger/status` & `GET /ledger/verify`
-- `GET /ledger/status`: Returns current blockchain height, genesis hash, latest block hash, and total sealed defect records.
-- `GET /ledger/verify`: Traverses the cryptographic hash-chain, recomputing block SHA-256 digests and validating HMAC digital signatures.
+- `GET /ledger/status` returns the latest block height, hashes, distinct sealed defect count, and verification status.
+- `GET /ledger/verify` checks block links and HMAC signatures and recomputes the Merkle roots against stored inspection evidence, including clean inspections, available crop bytes, and model fingerprints.
 
 ```bash
 curl http://localhost:8000/ledger/verify
@@ -250,13 +259,16 @@ curl http://localhost:8000/ledger/verify
 ---
 
 ### `POST /ledger/seal` & `GET /ledger/blocks`
-- `POST /ledger/seal`: Cryptographically seals an inspection batch into an immutable block with a SHA-256 Merkle tree root and HMAC digital signature.
-- `GET /ledger/blocks`: Chronological block explorer returning all sealed blocks in the immutable chain.
+- `POST /ledger/seal` signs the inspection records for the requested `batch_id` and optional `station_id`. Omit `station_id` to include all stations. The API returns `404` for a scope without inspection records and `409` if verification of the existing ledger fails. Sealing the same snapshot again returns its existing block.
+- `GET /ledger/blocks` lists the persisted blocks in order. Each seal identifies its inspection scope and the last inspection ID included.
+
+Set `FACTORYEYE_LEDGER_SECRET` to a stable random secret for managed deployments. With the setting unset, FactoryEye generates a key in `data/factoryeye_audit.db.ledger-key` on first use. Back up the signing key and audit database together and restrict access to the key. Existing signatures require the same key after restart.
 
 ```bash
 curl -X POST http://localhost:8000/ledger/seal \
+  -H "Authorization: Bearer $FACTORYEYE_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"batch_id": "BATCH-2026-COIL-A", "notes": "Production cold-rolled coil certified."}'
+  -d '{"batch_id": "BATCH-2026-COIL-A", "station_id": "STATION_01", "notes": "Rolling inspection complete."}'
 ```
 
 ---
@@ -353,8 +365,11 @@ curl -X POST "http://localhost:8000/thermal/inspect?conf=0.25&render_annotated=t
 
 ## 11. Strip Encoder & Actuator Synchronization
 
+Live tracking reports calculated trigger events. The current repository has no physical device connection or acknowledgement. Set `FACTORYEYE_ADMIN_TOKEN` on the server and send it as a bearer token on live control mutations. Missing or invalid credentials return `401`. A server with no configured admin token returns `503` on those routes.
+
 ### `GET /actuators/status`
-Returns rotary quadrature encoder position, line velocity ($m/s, m/min$), tracked flaw count in transit, firing accuracy ($\pm\text{mm}$), and timing jitter ($\text{ms}$).
+
+Returns encoder position, line speed, flaw count, and `total_triggers_calculated`. `total_triggers_fired` counts acknowledged hardware actions. Measured positional accuracy and timing jitter are `null` when no measurements are available.
 
 ```bash
 curl http://localhost:8000/actuators/status
@@ -363,11 +378,13 @@ curl http://localhost:8000/actuators/status
 ---
 
 ### `GET /actuators/queue` & `POST /actuators/register-flaw`
-- `GET /actuators/queue`: Returns active FIFO queue of flaws traveling along downstream conveyor.
-- `POST /actuators/register-flaw`: Enqueues detected defects for downstream actuator firing.
+
+- `GET /actuators/queue` returns tracked flaws with their target and evaluated stations.
+- `POST /actuators/register-flaw` enqueues a flaw at the tracked strip position and requires an admin token.
 
 ```bash
 curl -X POST "http://localhost:8000/actuators/register-flaw" \
+  -H "Authorization: Bearer ${FACTORYEYE_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"defect_class": "crack", "confidence": 0.92, "severity_grade": "CRITICAL", "transverse_mm": 540.0}'
 ```
@@ -375,10 +392,12 @@ curl -X POST "http://localhost:8000/actuators/register-flaw" \
 ---
 
 ### `POST /actuators/encoder-tick`
-Advances line displacement via encoder pulses or delta meters, evaluates valve lead compensation, and fires digital output trigger events.
+
+Advances strip displacement using encoder pulses or meters, then returns due calculations with `execution_status` set to `NOT_DISPATCHED`. This route requires an admin token.
 
 ```bash
 curl -X POST "http://localhost:8000/actuators/encoder-tick" \
+  -H "Authorization: Bearer ${FACTORYEYE_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"delta_meters": 5.0, "current_speed_mpm": 600.0}'
 ```
@@ -386,9 +405,10 @@ curl -X POST "http://localhost:8000/actuators/encoder-tick" \
 ---
 
 ### `GET /actuators/stations`, `POST /actuators/stations/{id}`, & `POST /actuators/simulate-transit`
-- `GET /actuators/stations`: Lists physical actuator stations, downstream distances ($m$), and valve latency parameters.
-- `POST /actuators/stations/{id}`: Dynamically calibrates station distance, lead latency, and channel assignment.
-- `POST /actuators/simulate-transit`: Runs an end-to-end multi-meter transit simulation across all downstream stations with injected defects.
+
+- `GET /actuators/stations` lists configured stations, downstream distances, and valve latency parameters.
+- `POST /actuators/stations/{id}` updates station distance, lead latency, or channel assignment and requires an admin token.
+- `POST /actuators/simulate-transit` runs injected flaws through a fresh tracking queue and encoder position using copied station settings. Returned events have `execution_status` set to `SIMULATED`.
 
 ```bash
 curl -X POST "http://localhost:8000/actuators/simulate-transit" \
@@ -401,20 +421,20 @@ curl -X POST "http://localhost:8000/actuators/simulate-transit" \
 ## 12. QA Audit Trail & Quality Certificates
 
 ### `GET /audit/defects` & `GET /audit/defects/{id}/crop`
-- `GET /audit/defects`: Paginated historical defect query filtered by station ID, defect class, and confidence.
-- `GET /audit/defects/{id}/crop`: High-resolution localized thumbnail crop of historical defect instance.
+- `GET /audit/defects` returns paginated records filtered by batch ID, station ID, defect class, or confidence. Items include the batch and model fingerprint when available.
+- `GET /audit/defects/{id}/crop` returns a JPEG from the original inspected frame. It returns `404` if evidence is unavailable, including records created before crop storage was introduced.
 
 ---
 
 ### `GET /audit/stats/summary` & `GET /audit/stats/trends`
-- `GET /audit/stats/summary`: Real-time inspection counts, defect discovery rate, quality yield percentage, and mean latency.
+- `GET /audit/stats/summary` returns inspection counts, defect detection rate, quality yield, and mean inference latency. Supply `batch_id` or `station_id` to restrict the summary.
 - `GET /audit/stats/trends`: Time-series trend analytics and Pareto defect class breakdown.
 
 ---
 
 ### `GET /audit/certificate` & `GET /audit/export`
-- `GET /audit/certificate`: Renders interactive ISO 9001 / EN 10204 3.1 Metallurgical Inspection Certificate with Merkle root digest and QR code.
-- `GET /audit/export`: Exports complete defect audit log as a downloadable CSV.
+- `GET /audit/certificate` renders printable inspection results for a `batch_id` and optional `station_id`. It shows a verified seal only when the current scope matches its stored signed snapshot. The report explains when inspection evidence is missing, unsealed, updated since sealing, or fails verification.
+- `GET /audit/export` downloads defect records as CSV, including the batch and model fingerprint when available.
 
 ---
 
